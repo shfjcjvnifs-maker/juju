@@ -13807,25 +13807,7 @@ local get_follow_target_anchor = LPH_NO_VIRTUALIZE(function(target)
         end
     end
 
-    if not position then
-        return nil
-    end
-
-    -- Shift prediction: apply fixed 0.1s lead when Shift is held, otherwise no prediction
-    local shift_held = user_input_service:IsKeyDown(Enum["KeyCode"]["LeftShift"]) or user_input_service:IsKeyDown(Enum["KeyCode"]["RightShift"])
-    local lead = shift_held and 0.1 or 0
-
-    if lead <= 0 then
-        return position
-    end
-
-    local velocity = get_follow_target_velocity(target)
-
-    if not velocity then
-        return position
-    end
-
-    return position + velocity * lead
+    return position
 end)
 
 -- >> ( game )
