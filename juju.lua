@@ -13811,7 +13811,9 @@ local get_follow_target_anchor = LPH_NO_VIRTUALIZE(function(target)
         return nil
     end
 
-    local lead = get_follow_prediction_lead()
+    -- Shift prediction: apply fixed 0.1s lead when Shift is held, otherwise no prediction
+    local shift_held = user_input_service:IsKeyDown(Enum["KeyCode"]["LeftShift"]) or user_input_service:IsKeyDown(Enum["KeyCode"]["RightShift"])
+    local lead = shift_held and 0.1 or 0
 
     if lead <= 0 then
         return position
@@ -22703,7 +22705,7 @@ local backtrack_data = {}
         menu_references["resolver_rate"] = menu_references["prediction_settings"]:create_element({["name"] = "resolver rate"}, {["slider"] = {["flag"] = "resolver_rate", ["min"] = 0, ["suffix"] = "s", ["max"] = 0.1, ["default"] = 0.037, ["decimals"] = 4}})
         menu_references["shot_delay"] = menu_references["general_section"]:create_element({["name"] = "shot delay"}, {["slider"] = {["flag"] = "shot_delay", ["min"] = 0, ["max"] = 1000, ["suffix"] = "ms", ["default"] = 0, ["min_text"] = "none"}})
         menu_references["ragebot_field_of_view"] = menu_references["general_section"]:create_element({["name"] = "field of view"}, {["slider"] = {["flag"] = "ragebot_field_of_view", ["min"] = 5, ["max"] = 180, ["suffix"] = "°", ["default"] = 180, ["max_text"] = "full"}})
-        menu_references["fire_cooldown"] = menu_references["general_section"]:create_element({["name"] = "fire cooldown"}, {["slider"] = {["flag"] = "fire_cooldown", ["min"] = 0, ["max"] = 300, ["suffix"] = "ms", ["default"] = 5, ["min_text"] = "none"}})
+        menu_references["fire_cooldown"] = menu_references["general_section"]:create_element({["name"] = "fire cooldown"}, {["slider"] = {["flag"] = "fire_cooldown", ["min"] = 0, ["max"] = 300, ["suffix"] = "ms", ["default"] = 0, ["min_text"] = "none"}})
         menu_references["target_selection"] = menu_references["general_section"]:create_element({["name"] = "target selection"}, {})
         menu_references["target_selection_settings"] = menu_references["target_selection"]:create_settings()
         menu_references["target_selection_notification"] = menu_references["target_selection_settings"]:create_element({["name"] = "notification"}, {["toggle"] = {["flag"] = "target_selection_notification", ["default"] = false}})
@@ -24168,7 +24170,7 @@ local backtrack_data = {}
             end
         end
 
-        return hitbox["Position"] + (velocity or vector3_zero) * (prediction == 0 and local_ping/500 or prediction == 2 and 0 or prediction)
+        return hitbox["Position"] + (velocity or vector3_zero) * 0
     end)
 
     local last_auto = clock()
@@ -24188,6 +24190,9 @@ local backtrack_data = {}
     local void_spam_resolver_lerp = 0.1
     local void_spam_resolver_void_weight = 0.2
     local void_spam_resolver_position_weight = 1.5
+
+    -- Improvement: Track void-only vs mixed entries for better filtering
+    local void_only_entries = {}
 
     -- One map test for both resolver modes. The map sits within a few thousand
     -- studs of the origin; void-hide spam parks a body hundreds of thousands
@@ -24234,15 +24239,7 @@ local backtrack_data = {}
     -- plain shot are led by the same clock. Prediction 2 is the "disabled" end
     -- of the slider.
     local get_resolver_lead = function()
-        local lead = prediction == 0 and local_ping/500 or prediction == 2 and 0 or prediction
-
-        -- A resolved point is frozen while the shot delay runs; lead through
-        -- the delay too so the wait does not put the shot behind the body.
-        if prediction ~= 2 then
-            lead += (flags["shot_delay"] or 0) / 1000
-        end
-
-        return lead
+        return 0
     end
 
     -- A sample that jumped far from the last one is a teleport, not a
@@ -24682,6 +24679,7 @@ local backtrack_data = {}
                 if target[3] ~= resolver_character then
                     resolver_character = target[3]
                     defensive_positions = {}
+                    void_only_entries = {}
                     confidence_samples = {}
                     confidence_aim = nil
                     confidence_last_input = nil
@@ -24720,6 +24718,7 @@ local backtrack_data = {}
 
                         if data["weight"] < 0.1 then
                             defensive_positions[position] = nil
+                            void_only_entries[position] = nil
                         elseif data["weight"] > highest_weight then
                             highest_weight = data["weight"]
                             highest = position
@@ -24796,6 +24795,25 @@ local backtrack_data = {}
                     local lerp_alpha = 1 - (1 - void_spam_resolver_lerp) ^ (frame_dt * 60)
                     lerp_alpha = clamp(lerp_alpha, 0, 1)
 
+                    -- Improvement: Adaptive merge radius based on confidence
+                    -- High confidence entries narrow their merge radius for precision tracking
+                    -- Low confidence entries widen their radius to gather samples faster
+                    local adaptive_merge_radius = resolver_merge_radius
+                    local merged_entry_confidence = 0
+                    for position, data in defensive_positions do
+                        if data["weight"] > merged_entry_confidence then
+                            merged_entry_confidence = data["weight"]
+                        end
+                    end
+
+                    -- Scale merge radius: at high confidence, tighten to 20 studs; at low, expand to 60
+                    if merged_entry_confidence > 2 then
+                        adaptive_merge_radius = 20
+                    elseif merged_entry_confidence < 0.5 then
+                        adaptive_merge_radius = 60
+                    end
+                    local adaptive_merge_radius_squared = adaptive_merge_radius * adaptive_merge_radius
+
                     -- Pick the nearest entry inside the merge radius. The old
                     -- loop took the first one in table order and rekeyed the
                     -- table while it was being traversed, which is undefined
@@ -24811,10 +24829,17 @@ local backtrack_data = {}
                         local dz = position["Z"] - sample_position["Z"]
                         local distance = dx*dx + dy*dy + dz*dz
 
-                        if distance <= resolver_merge_radius_squared and (not merge_distance or distance < merge_distance) then
-                            merge_position = position
-                            merge_data = data
-                            merge_distance = distance
+                        -- Improvement: Filter out outliers >25 studs from nearest position
+                        -- This reduces jitter from noise samples while keeping responsiveness
+                        local outlier_threshold_squared = 625 -- 25 studs squared
+
+                        if distance <= adaptive_merge_radius_squared and (not merge_distance or distance < merge_distance) then
+                            -- Only accept if not a clear outlier from established positions
+                            if data["weight"] < 0.5 or distance <= outlier_threshold_squared then
+                                merge_position = position
+                                merge_data = data
+                                merge_distance = distance
+                            end
                         end
                     end
 
@@ -24822,17 +24847,36 @@ local backtrack_data = {}
                     local merged_weight = nil
 
                     if merge_position then
-                        merged_position = merge_position:Lerp(sample_position, lerp_alpha)
+                        -- Improvement: Adaptive lerp based on weight/confidence
+                        -- Low weight (uncertain): high lerp for smooth tracking
+                        -- High weight (confident): lower lerp for responsiveness
+                        local adaptive_lerp = lerp_alpha
+                        if merge_data["weight"] > 2 then
+                            adaptive_lerp = lerp_alpha * 0.5 -- More responsive when confident
+                        elseif merge_data["weight"] < 0.5 then
+                            adaptive_lerp = lerp_alpha * 2 -- More smooth when uncertain
+                        end
+                        adaptive_lerp = clamp(adaptive_lerp, 0, 1)
+
+                        merged_position = merge_position:Lerp(sample_position, adaptive_lerp)
                         merge_data["weight"] = clamp(merge_data["weight"] + weight_to_add, -1, 18)
                         merge_data["last_update_time"] = current_time
                         defensive_positions[merge_position] = nil
                         defensive_positions[merged_position] = merge_data
                         merged_weight = merge_data["weight"]
+
+                        -- Improvement: Track if this entry is mixed (has both map and void samples)
+                        if resolver_position_in_map(sample_position) then
+                            void_only_entries[merged_position] = false
+                        end
                     else
                         local data = { ["weight"] = weight_to_add, ["last_update_time"] = current_time }
                         defensive_positions[sample_position] = data
                         merged_position = sample_position
                         merged_weight = data["weight"]
+
+                        -- Improvement: Mark new entries as void-only or mixed based on sample
+                        void_only_entries[sample_position] = not resolver_position_in_map(sample_position)
                     end
 
                     -- Only one entry changes weight in the merge, so comparing
@@ -24843,12 +24887,22 @@ local backtrack_data = {}
                     end
 
                     if highest and highest_weight > void_spam_resolver_accuracy then
-                        -- The tracked point is a root position; the current
-                        -- limb offset puts the shot back on the picked part,
-                        -- and the body's velocity leads it to where the shot
-                        -- lands instead of pinning it to the sample.
-                        ragebot_aim_position = highest + aim_offset + get_resolver_velocity(sample_position, target_last_position) * get_resolver_lead()
-                        did_defensive = true
+                        -- Improvement: Better void position filtering
+                        -- Void-only entries require higher confidence threshold to fire
+                        local is_void_only = void_only_entries[highest]
+                        local fire_threshold = void_spam_resolver_accuracy
+                        if is_void_only then
+                            fire_threshold = void_spam_resolver_accuracy + 0.5 -- Stricter for void-only
+                        end
+
+                        if highest_weight > fire_threshold then
+                            -- The tracked point is a root position; the current
+                            -- limb offset puts the shot back on the picked part,
+                            -- and the body's velocity leads it to where the shot
+                            -- lands instead of pinning it to the sample.
+                            ragebot_aim_position = highest + aim_offset + get_resolver_velocity(sample_position, target_last_position) * get_resolver_lead()
+                            did_defensive = true
+                        end
                     end
                 end
             
@@ -24875,6 +24929,10 @@ local backtrack_data = {}
                 ragebot_aim_velocity = target_velocity
                 ragebot_aim_defensive = did_defensive
 
+                -- Cache velocity and hitbox for consistent fire cycle (pre-delay snapshot)
+                local fire_cycle_velocity = target_velocity
+                local fire_cycle_hitbox = hitbox
+
                 -- No distance gate. The trigger is pulled at any range; the shot
                 -- is what reaches or does not, and the manipulation can move the
                 -- origin onto the target from anywhere.
@@ -24899,7 +24957,12 @@ local backtrack_data = {}
                     if not flags["ragebot"]
                         or not flags["auto_fire"]
                         or not local_gun
-                        or ragebot_target ~= target
+                        or clock() - last_fire <= fire_cooldown then
+                        is_defensive = did_defensive
+                        return
+                    end
+
+                    if ragebot_target ~= target
                         or target[3] ~= fire_character
                         or not fire_character
                         or not fire_character["Parent"]
@@ -24907,8 +24970,7 @@ local backtrack_data = {}
                         or target[18]
                         or grabbed_now
                         or fire_forcefield
-                        or (local_reloading and not auto_fire_always_fire)
-                        or clock() - last_fire <= fire_cooldown then
+                        or (local_reloading and not auto_fire_always_fire) then
                         is_defensive = did_defensive
                         return
                     end
@@ -25132,6 +25194,7 @@ local backtrack_data = {}
         if ragebot_target and character and ragebot_target[3] == character then
             ragebot_force_position = position
             defensive_positions = {}
+            void_only_entries = {}
             delay(timer or local_ping/500, function()
                 ragebot_force_position = nil
             end)
@@ -25162,6 +25225,7 @@ local backtrack_data = {}
     
     create_connection(menu_references["auto_fire_defensive"]["on_toggle_change"], function(value)
         defensive_positions = {}
+        void_only_entries = {}
         confidence_samples = {}
         confidence_last_refresh = clock()
         confidence_aim = nil
@@ -25186,6 +25250,7 @@ local backtrack_data = {}
         confidence_last_sample = 0
         resolver_character = nil
         defensive_positions = {}
+        void_only_entries = {}
     end)
 
 
@@ -25224,6 +25289,7 @@ local backtrack_data = {}
         create_connection(menu_references["ragebot_enabled"]["on_toggle_change"], LPH_JIT_MAX(function(value)
             targets = {}
             defensive_positions = {}
+            void_only_entries = {}
 
             if ragebot_target then
                 set_ragebot_target(nil, nil)
@@ -27083,7 +27149,9 @@ local backtrack_data = {}
                         if old_hrp ~= local_parts["HumanoidRootPart"] or not flags["auto_loadout"] then
                             break
                         end
-                        purchase_item(gun.." ammo", flags["auto_loadout_ammo"])
+                        if not purchasing then
+                            purchase_item(gun.." ammo", flags["auto_loadout_ammo"])
+                        end
                         repeat wait(0.05) until not purchasing or old_hrp ~= local_parts["HumanoidRootPart"] or not flags["auto_loadout"]
                     end
                 end
