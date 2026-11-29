@@ -8671,7 +8671,8 @@ local ragebot_random_part_tick = 0
 -- parts may be the live parts map or a backtrack snapshot; a part missing
 -- from the given map can never be aimed at, so fall back to the root.
 local resolve_ragebot_hitbox_part = function(parts, flag)
-    local mode = (flags[flag or "ragebot_hitbox"] or {})[1] or "head"
+    -- /plan: auto fire always aims at the head. The menu dropdown is ignored.
+    local mode = "head"
     local candidates = ragebot_hitbox_candidates[mode] or ragebot_hitbox_candidates.head
 
     if not parts then
@@ -29827,12 +29828,14 @@ local get_backtrack_models = nil
     end
 
     -- >> ( reduce shotgun spread )
+    -- /plan: gun spread removed (internal/always). The hook is always active
+    -- at full reduction, so the toggle and its amount no longer matter.
 
     do
         local func_cache = {}
         local connection = nil
         local connection2 = nil
-        local reduce_amount = 0.65
+        local reduce_amount = 0
 
         local on_tool_added = function(tool)
             if not tool then
@@ -29864,38 +29867,23 @@ local get_backtrack_models = nil
             func_cache = {}
         end
 
-        create_connection(menu_references["reduce_shotgun_spread"]["on_toggle_change"], function(value)
-            for i = 1, #func_cache do
-                getfenv(func_cache[i])["math"] = nil
-                func_cache[i] = nil
-            end
+        -- Always active: hook every local shotgun on load, re-hook on equip
+        -- and reset on respawn. The menu toggle is ignored.
+        task.spawn(function()
+            for handle, data in local_guns do
+                local tool = handle["Parent"]
 
-            if connection then
-                connection:Disconnect()
-                connection = nil
-            end
-
-            if connection2 then
-                connection2:Disconnect()
-                connection2 = nil
-            end
-
-            if value then
-                for handle, data in local_guns do
-                    local tool = handle["Parent"]
-
-                    if tool then
-                        on_tool_added(tool)
-                    end
+                if tool then
+                    on_tool_added(tool)
                 end
-
-                connection = create_connection(signals["on_local_tool_equipped"], on_tool_added)
-                connection2 = create_connection(signals["on_local_character_added"], reset)
             end
         end)
 
+        connection = create_connection(signals["on_local_tool_equipped"], on_tool_added)
+        connection2 = create_connection(signals["on_local_character_added"], reset)
+
         create_connection(menu_references["reduce_shotgun_spread_amount"]["on_slider_change"], function(value)
-            reduce_amount = (101-value)/100
+            -- /plan: amount slider no longer applies; spread is always zero.
         end)
     end 
 
@@ -31831,6 +31819,51 @@ end
 
 local anti_ban_seen = {}
 
+-- Full watchdog, not just ChildAdded: every add, every remove and every value
+-- change inside BodyEffects is notified, so if the game ever writes a report
+-- flag here under a name the word list does not know, it is still seen. The
+-- debug toggle turns on a notification for every change; without it only the
+-- keyword matches alert.
+local anti_ban_debug_change = function(child, new_value)
+    if flags["anti_report_debug"] then
+        local readable
+
+        if typeof(new_value) == "table" then
+            readable = "table"
+        else
+            readable = tostring(new_value)
+        end
+
+        new_notification("[anti ban] " .. tostring(child["Name"]) .. " = " .. readable, 2)
+    end
+
+    if anti_ban_matches(child["Name"]) then
+        anti_ban_fire(child["Name"])
+    end
+end
+
+local anti_ban_watch_child = function(child)
+    if anti_ban_seen[child] then
+        return
+    end
+
+    anti_ban_seen[child] = true
+
+    warn("[juju anti ban] BodyEffects marker: " .. tostring(child["Name"]))
+
+    -- ValueBase children (BoolValue, StringValue, ...) hold the state; their
+    -- Value changes are the interesting part.
+    if child:IsA("ValueBase") then
+        create_connection(child:GetPropertyChangedSignal("Value"), function()
+            anti_ban_debug_change(child, child["Value"])
+        end)
+    end
+
+    if anti_ban_matches(child["Name"]) then
+        anti_ban_fire(child["Name"])
+    end
+end
+
 local anti_ban_watch = function(character)
     local body_effects = character:WaitForChild("BodyEffects", 9e9)
 
@@ -31838,20 +31871,18 @@ local anti_ban_watch = function(character)
         return
     end
 
-    create_connection(body_effects["ChildAdded"], function(child)
-        if anti_ban_seen[child] then
-            return
+    for _, child in body_effects:GetChildren() do
+        anti_ban_watch_child(child)
+    end
+
+    create_connection(body_effects["ChildAdded"], anti_ban_watch_child)
+
+    create_connection(body_effects["ChildRemoved"], function(child)
+        if flags["anti_report_debug"] then
+            new_notification("[anti ban] removed " .. tostring(child["Name"]), 2)
         end
 
-        anti_ban_seen[child] = true
-
-        local name = tostring(child["Name"])
-
-        warn("[juju anti ban] BodyEffects marker: " .. name)
-
-        if anti_ban_matches(name) then
-            anti_ban_fire(name)
-        end
+        anti_ban_seen[child] = nil
     end)
 end
 
@@ -31894,10 +31925,31 @@ end)
     }
 
     -- The elements are made with the rest of the menu. Only their test button
-    -- is wired here, because it reads this detector's own state.
+    -- is wired here, because it reads this detector's own state. It bypasses
+    -- the anti report toggle entirely: the point of a test button is to see
+    -- the notification when the toggle is still off, exactly like other
+    -- "test" buttons in this menu (hit sound test fires the sound whether the
+    -- feature is on or not).
     create_connection(menu_references["anti_report_test"]["on_clicked"], function()
         state["last"] = -9e9
-        on_reported("test", "you have been reported [test]")
+
+        local element = menu_references["anti_report_action"]
+        local action = (element and element["value"] and element["value"][1]) or (flags["anti_report_action"] and flags["anti_report_action"][1]) or "notify"
+
+        new_notification("[anti-rep] test | you have been reported [test]", 3)
+
+        if action == "kick" then
+            task.wait(0.5)
+            localPlayer:Kick("[juju anti report] you have been reported [test]")
+        elseif action == "rejoin" then
+            task.wait(0.5)
+
+            if flags["anti_report_new_server"] then
+                teleport_service:Teleport(game["PlaceId"], localPlayer)
+            else
+                teleport_service:TeleportToPlaceInstance(game["PlaceId"], game["JobId"], localPlayer)
+            end
+        end
     end)
 
     local contains_any = function(text, list)
