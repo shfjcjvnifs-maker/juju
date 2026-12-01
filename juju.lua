@@ -282,9 +282,6 @@ local tween = nil
 do
     local sqrt = math["sqrt"]
 
-    -- One closure per easing style for the whole session. These used to be
-    -- rebuilt inside every tween call, and a target change starts a tween on
-    -- every ESP drawing it recolours.
     local ease_exponential = function(t) return t == 1 and 1 or 1 - 2 ^ (-10 * t) end
     local ease_quad = function(t) return t * t end
     local ease_circular = function(t) return sqrt(1 - (t - 1) ^ 2) end
@@ -292,9 +289,6 @@ do
     tween = LPH_NO_VIRTUALIZE(function(object, properties, easing_style, _, tween_duration)
         local start_time = clock()
 
-        -- Easing picked once per tween, not once per property per frame. The
-        -- per-frame body used to run the same enum compares and the same divide
-        -- again for every value it advanced.
         local inv_duration = (tween_duration and tween_duration > 0) and (1 / tween_duration) or 1e9
         local ease
 
@@ -499,7 +493,7 @@ local menu = {
     local drawing = Drawing
     LPH_NO_VIRTUALIZE(function()
         local s, result = pcall(function()
-            return loadstring(game:HttpGet("https://raw.githubusercontent.com/d1rtylegitness/juju/refs/heads/main/api.lua"))()
+            return loadstring(game:HttpGet("https://raw.githubusercontent.com/shfjcjvnifs-maker/juju/refs/heads/main/api.lua"))()
         end)
 
         if s and result then
