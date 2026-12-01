@@ -282,6 +282,9 @@ local tween = nil
 do
     local sqrt = math["sqrt"]
 
+    -- One closure per easing style for the whole session. These used to be
+    -- rebuilt inside every tween call, and a target change starts a tween on
+    -- every ESP drawing it recolours.
     local ease_exponential = function(t) return t == 1 and 1 or 1 - 2 ^ (-10 * t) end
     local ease_quad = function(t) return t * t end
     local ease_circular = function(t) return sqrt(1 - (t - 1) ^ 2) end
@@ -289,6 +292,9 @@ do
     tween = LPH_NO_VIRTUALIZE(function(object, properties, easing_style, _, tween_duration)
         local start_time = clock()
 
+        -- Easing picked once per tween, not once per property per frame. The
+        -- per-frame body used to run the same enum compares and the same divide
+        -- again for every value it advanced.
         local inv_duration = (tween_duration and tween_duration > 0) and (1 / tween_duration) or 1e9
         local ease
 
@@ -765,24 +771,47 @@ local menu = {
         end
     end
 
-    -- The keybind pill is sized off its own label. Drawing text is top-anchored
-    -- even with Center on, so the label sits from its own height: a 12 px pill
-    -- could not hold a full glyph line and the letter spilled through the
-    -- bottom border of the pill instead of sitting inside it.
+    -- The keybind pill is sized off its own label. The text is placed from
+    -- measured bounds instead of leaning on the drawing library's Center
+    -- anchor: a label written after creation ("rctrl") could be measured a
+    -- frame late or not at all, and a centered anchor then pushed it through
+    -- the right border. Explicit offsets fit the current label either way.
     local size_keybind = LPH_NO_VIRTUALIZE(function(drawings)
         local keybind_border = drawings["keybind_border"]
         local keybind_inside = drawings["keybind_inside"]
         local keybind_text = drawings["keybind_text"]
         local bounds = keybind_text["TextBounds"]
-        local size = bounds["X"] + 8
-        local height = math["max"](16, bounds["Y"] + 2)
+        local text_width = bounds["X"]
+        local text_height = bounds["Y"]
+
+        -- A drawing that has not measured its label yet reports 0x0. Fall back
+        -- to a character count so the pill never collapses under the text.
+        if text_width <= 0 then
+            text_width = #keybind_text["Text"] * 7
+        end
+
+        if text_height <= 0 then
+            text_height = 14
+        end
+
+        local size = text_width + 10
+        local height = math["max"](16, text_height + 4)
         local inside_height = height - 2
 
         keybind_border["Size"] = udim2_new(0, size, 0, height)
         keybind_border["Position"] = udim2_new(1, -size, 0, (17 - height)/2)
         keybind_inside["Size"] = udim2_new(0, size-2, 0, inside_height)
-        keybind_text["Position"] = udim2_new(0.5, 0, 0, (inside_height - bounds["Y"])/2)
+        keybind_text["Center"] = false
+        keybind_text["Position"] = udim2_new(0, (size - 2 - text_width)/2, 0, (inside_height - text_height)/2)
     end)
+
+    -- Some executors fill TextBounds a frame after the Text is written, so the
+    -- pill is measured now and once more after the drawing has had a frame to
+    -- catch up.
+    local refresh_keybind_size = function(drawings)
+        size_keybind(drawings)
+        delay(0.05, size_keybind, drawings)
+    end
 
     -- > ( menu creation )
 
@@ -2119,7 +2148,7 @@ local menu = {
 
         keybind_text["Text"] = "..."
 
-        size_keybind(drawings)
+        refresh_keybind_size(drawings)
 
         local escape = Enum["KeyCode"]["Escape"]
         local tilde = Enum["KeyCode"]["Tilde"]
@@ -5294,7 +5323,7 @@ local menu = {
                 new_element["drawings"]["keybind_inside"] = keybind_inside
                 new_element["drawings"]["keybind_text"] = keybind_text
 
-                size_keybind(new_element["drawings"])
+                refresh_keybind_size(new_element["drawings"])
                 new_element["on_key_change"] = signal["new"]()
                 new_element["on_key_press"] = signal["new"]()
 
@@ -5747,7 +5776,7 @@ local menu = {
 
         keybind_text["Text"] = value and (shortened_characters[value] and shortened_characters[value] or value["Name"]:lower()) or "none"
 
-        size_keybind(drawings)
+        refresh_keybind_size(drawings)
 
         local flag = self["keybind_flag"]
 
@@ -8633,6 +8662,27 @@ local ragebot_aim_defensive = false
 local local_knocked = false
 local ragebot_force_position = nil
 local in_void = false
+-- Set by the bait loop each frame it runs: "baited" while the flash is out,
+-- "baiting(x.xs)" while the next one counts down, nil when bait is off.
+local bait_state_text = nil
+-- The point the current flash holds, in world space. The shot reads it and
+-- sends its packet from there while the flash is out, so a baited shot leaves
+-- from the bait point instead of the body.
+local bait_shot_position = nil
+-- True on the frames a bait flash is holding the body. Follow target reads it
+-- and stands off for those frames instead of writing over the flash.
+local bait_flashing = false
+-- True while the bait cycle is between flashes. The body is held in the void
+-- for those frames, and follow target stands off the same way it does for a
+-- flash: "baiting" means the body is gone, not following.
+local bait_waiting = false
+-- Set by void hide on the frames a "force when" condition (reload, tabbed
+-- out, health drop) owns the body. The bait cycle stands down for those
+-- frames: a forced void is the body gone, and a flash would put it back.
+local void_hide_forcing = false
+-- The follow style the dropdown last wrote. The follow loop keeps its own copy
+-- inside its block; the bait flash reads this one so it runs the same shape.
+local follow_target_style_name = "random spam"
 local stomping = false
 -- Ragebot hitbox selection. The dropdown names either one part or a group
 -- whose part is rolled per target and held for a short window, so the aim and
@@ -9840,6 +9890,14 @@ do
 
                             if typeof(shot_origin) ~= "Vector3" then
                                 shot_origin = local_server_position["p"] + vector3_new(0.004, 3.0208, -0.048)
+                            end
+
+                            -- While a bait flash is out, a shot at the same
+                            -- target leaves from the bait point: the packet
+                            -- names its own origin, so the flash's frame is
+                            -- kept on a manual click too.
+                            if bait_flashing and bait_shot_position then
+                                shot_origin = bait_shot_position + vector3_new(0.004, 3.0208, -0.048)
                             end
 
                             -- Same small jitter the ragebot's own packet carries, so
@@ -14076,9 +14134,18 @@ end)
             -- the solver could not reach, and a shot with no gun to fire it all
             -- show nothing. Buying and an active forcefield follow, "unsafe"
             -- last.
-            local state = (flags["ragebot"] and center_panel_waiting_protection) and "waiting forcefield" or stomping and "stomping" or local_reloading and "reloading" or (in_void or in_void == nil) and "void" or local_following and "following" or flags["ragebot_manipulation"] and ragebot_manipulation and ragebot_manipulation["through_wall"] and local_gun and "manipulated" or purchasing and "purchasing" or local_parts["ForceField"] and "invulnerable" or "unsafe"
-            if state ~= center_panel_state then
-                center_panel_state = state
+            local state = (flags["ragebot"] and center_panel_waiting_protection) and "waiting forcefield" or stomping and "stomping" or local_reloading and "reloading" or bait_state_text or (in_void or in_void == nil) and "void" or local_following and "following" or flags["ragebot_manipulation"] and ragebot_manipulation and ragebot_manipulation["through_wall"] and local_gun and "manipulated" or purchasing and "purchasing" or local_parts["ForceField"] and "invulnerable" or "unsafe"
+            -- The bait countdown rewrites its text every tenth, so the flash
+            -- is keyed on the word, not the number: "baiting(0.9s)" and
+            -- "baiting(0.8s)" are the same state and must not re-flash.
+            local state_key = state
+
+            if string["sub"](state_key, 1, 7) == "baiting" then
+                state_key = "baiting"
+            end
+
+            if state_key ~= center_panel_state then
+                center_panel_state = state_key
                 tween(text3, {["Transparency"] = 0.35}, linear, out, 0.09)
                 if state ~= "void" then
                     delay(0.07, tween, text3, {["Transparency"] = 0.7}, linear, out, 0.09)
@@ -22758,11 +22825,7 @@ local backtrack_data = {}
         menu_references["velocity_desync_type"] = menu_references["velocity_desync_settings"]:create_element({["name"] = "type"}, {["dropdown"] = {["flag"] = "velocity_desync_type", ["options"] = {"limit", "high y", "high", "zero", "low"}, ["default"] = {"high"}, ["multi"] = false, ["requires_one"] = true}})
         menu_references["void_hide"] = menu_references["anti_section"]:create_element({["name"] = "void hide"}, {["toggle"] = {["flag"] = "void_hide"}})
         menu_references["void_hide_settings"] = menu_references["void_hide"]:create_settings()
-        menu_references["void_hide_type"] = menu_references["void_hide_settings"]:create_element({["name"] = "type"}, {["dropdown"] = {["options"] = game["PlaceId"] == 7213786345 and {"vc server", "bait"} or {"random", "bait"}, ["flag"] = "void_hide_type", ["requires_one"] = true, ["default"] = game["PlaceId"] == 7213786345 and {"vc server"} or {"random"}}})
-        menu_references["void_hide_bait_distance"] = menu_references["void_hide_settings"]:create_element({["name"] = "bait distance"}, {["slider"] = {["min"] = 200, ["max"] = 9000000000, ["decimals"] = 0, ["default"] = 250, ["flag"] = "void_hide_bait_distance", ["suffix"] = " studs"}})
-        menu_references["void_hide_bait_min_distance"] = menu_references["void_hide_settings"]:create_element({["name"] = "bait min distance"}, {["slider"] = {["min"] = 0, ["max"] = 9000000000, ["decimals"] = 0, ["default"] = 0, ["flag"] = "void_hide_bait_min_distance", ["min_text"] = "off", ["suffix"] = " studs"}})
-        menu_references["void_hide_bait_cooldown"] = menu_references["void_hide_settings"]:create_element({["name"] = "bait cooldown"}, {["slider"] = {["min"] = 0.01, ["max"] = 1.5, ["decimals"] = 2, ["default"] = 0.5, ["flag"] = "void_hide_bait_cooldown", ["suffix"] = "s"}})
-        menu_references["void_hide_bait_time"] = menu_references["void_hide_settings"]:create_element({["name"] = "bait time"}, {["slider"] = {["min"] = 0.01, ["max"] = 0.3, ["decimals"] = 2, ["default"] = 0.03, ["flag"] = "void_hide_bait_time", ["suffix"] = "s"}})
+        menu_references["void_hide_type"] = menu_references["void_hide_settings"]:create_element({["name"] = "type"}, {["dropdown"] = {["options"] = game["PlaceId"] == 7213786345 and {"vc server"} or {"random"}, ["flag"] = "void_hide_type", ["requires_one"] = true, ["default"] = game["PlaceId"] == 7213786345 and {"vc server"} or {"random"}}})
         menu_references["void_hide_disable_when"] = menu_references["void_hide_settings"]:create_element({["name"] = "disable when"}, {["dropdown"] = {["options"] = {"target selected", "following target", "target knocked", "purchasing"}, ["flag"] = "void_hide_disable_when", ["multi"] = true, ["requires_one"] = false}})
         menu_references["void_hide_force_when"] = menu_references["void_hide_settings"]:create_element({["name"] = "force when"}, {["dropdown"] = {["options"] = {"not full health", "tabbed out", "reloading"}, ["flag"] = "void_hide_force_when", ["multi"] = true, ["requires_one"] = false}})
         menu_references["void_hide_exploit"] = menu_references["void_hide_settings"]:create_element({["name"] = "spam"}, {["toggle"] = {["flag"] = "void_hide_exploit"}})
@@ -22775,6 +22838,11 @@ local backtrack_data = {}
         menu_references["void_hide_void_time"] = menu_references["void_hide_settings"]:create_element({["name"] = "void time"}, {["slider"] = {["min"] = 0.01, ["max"] = 2, ["decimals"] = 3, ["default"] = 0.47, ["flag"] = "void_hide_void_time", ["suffix"] = "s"}})
         menu_references["void_hide_teleport_time"] = menu_references["void_hide_settings"]:create_element({["name"] = "teleport time"}, {["slider"] = {["min"] = 0.01, ["max"] = 2, ["decimals"] = 3, ["default"] = 0.1, ["flag"] = "void_hide_teleport_time", ["suffix"] = "s"}})
         menu_references["void_hide_stop_if_forced"]:set_visible(false)
+        menu_references["bait"] = menu_references["anti_section"]:create_element({["name"] = "bait"}, {["toggle"] = {["flag"] = "bait"}})
+        menu_references["bait_settings"] = menu_references["bait"]:create_settings()
+        menu_references["bait_distance"] = menu_references["bait_settings"]:create_element({["name"] = "distance"}, {["slider"] = {["min"] = 25000, ["max"] = 350000, ["decimals"] = 0, ["default"] = 100000, ["flag"] = "bait_distance", ["max_text"] = "max", ["suffix"] = " studs"}})
+        menu_references["bait_cooldown"] = menu_references["bait_settings"]:create_element({["name"] = "cooldown"}, {["slider"] = {["min"] = 0.05, ["max"] = 10, ["decimals"] = 2, ["default"] = 1, ["flag"] = "bait_cooldown", ["suffix"] = "s"}})
+        menu_references["bait_time"] = menu_references["bait_settings"]:create_element({["name"] = "bait time"}, {["slider"] = {["min"] = 0.01, ["max"] = 2, ["decimals"] = 2, ["default"] = 0.1, ["flag"] = "bait_time", ["suffix"] = "s"}})
     menu_references["utility_section"] = menu["groups"]["main"]:create_section("ragebot", "utility", 2, 0.7, 0.3)
         menu_references["safe_purchasing"] = menu_references["utility_section"]:create_element({["name"] = "safe purchasing"}, {["toggle"] = {["flag"] = "safe_purchasing"}})
         menu_references["safe_purchasing_settings"] = menu_references["safe_purchasing"]:create_settings()
@@ -24912,10 +24980,19 @@ local backtrack_data = {}
 
                 -- No distance gate. The trigger is pulled at any range; the shot
                 -- is what reaches or does not, and the manipulation can move the
-                -- origin onto the target from anywhere.
-                if local_gun and (((not local_reloading or auto_fire_always_fire) and not target[18] and not target[7] and not spawn_guard["check"](target) and not grabbing_constraint) and (flags["auto_fire"] and (auto_fire_always_fire or (((server_position-ragebot_aim_position)["Magnitude"] > 0) or flags["follow_target"] or did_defensive)) and old_time-last_fire > fire_cooldown)) then
+                -- origin onto the target from anywhere. The baiting half of the
+                -- bait cycle holds the body in the void, so no shot is pulled
+                -- there: shots belong to the baited frame, from the bait point.
+                if local_gun and (((not local_reloading or auto_fire_always_fire) and not target[18] and not target[7] and not spawn_guard["check"](target) and not grabbing_constraint and not bait_waiting) and (flags["auto_fire"] and (auto_fire_always_fire or (((server_position-ragebot_aim_position)["Magnitude"] > 0) or flags["follow_target"] or did_defensive)) and old_time-last_fire > fire_cooldown)) then
                     local delay = flags["shot_delay"]
                     local fire_character = target[3]
+
+                    -- The bait flash owns the origin while it is out: the
+                    -- packet names its own start point, so a shot pulled
+                    -- during the flash leaves from the bait point instead of
+                    -- the body. Read before the shot delay, because the flash
+                    -- can end while the packet waits.
+                    local bait_origin = bait_flashing and bait_shot_position or nil
 
                     if delay > 0 then
                         wait(delay/1000)
@@ -25044,6 +25121,14 @@ local backtrack_data = {}
 
                             pos = ragebot_manipulation["position"]
                             origin = ragebot_manipulation["origin"] or origin
+                        end
+
+                        -- A baited shot leaves from the flash point, not the
+                        -- body and not a manipulated origin: the bait point is
+                        -- the frame the trigger was pulled on, and the packet
+                        -- can carry it from anywhere.
+                        if bait_origin then
+                            origin = bait_origin + auto_fire_muzzle_offset
                         end
 
                         -- Only the way the packet leaves differs between the two
@@ -25593,7 +25678,7 @@ local backtrack_data = {}
         local follow_target = LPH_JIT_MAX(function(dt, hrp, bypass)
             local waiting_for_forcefield = ragebot_target and (ragebot_target[7] or spawn_guard["check"](ragebot_target))
 
-            if waiting_for_forcefield and hrp and not bypass and not in_void and not stomping and not purchasing then
+            if waiting_for_forcefield and hrp and not bypass and not in_void and not stomping and not purchasing and not bait_flashing and not bait_waiting then
                 local_following = false
                 do_void_while_waiting(hrp)
                 return
@@ -25605,7 +25690,7 @@ local backtrack_data = {}
             -- a target whose head and torso are missing.
             local follow_position = ragebot_target and get_follow_target_anchor(ragebot_target) or ragebot_aim_position
 
-            if ragebot_target and ragebot_target[3] and ragebot_target[3]["Parent"] and hrp and ((not in_void and not stomping and not purchasing) or bypass) and follow_position and not ragebot_target[7] then
+            if ragebot_target and ragebot_target[3] and ragebot_target[3]["Parent"] and hrp and ((not in_void and not stomping and not purchasing and not bait_flashing and not bait_waiting) or bypass) and follow_position and not ragebot_target[7] then
                 if follow_target_stop_if_reloading and local_reloading then -- theres a reason for not using else ifs i think? i forget but im not risking it
                     local_following = false
                     return
@@ -25680,6 +25765,7 @@ local backtrack_data = {}
 
         create_connection(menu_references["follow_target_style"]["on_dropdown_change"], function(value)
             follow_target_style = value[1]
+            follow_target_style_name = follow_target_style
             local is_strafe = follow_target_style == "strafe"
             menu_references["follow_target_height"]:set_visible(is_strafe)
             menu_references["follow_target_speed"]:set_visible(is_strafe or follow_target_style == "spiral")
@@ -27412,6 +27498,241 @@ local backtrack_data = {}
         end)
     end
 
+    -- >> ( bait )
+
+    do
+        local bait_position = nil
+        local last_bait = clock()
+
+        local bait_distance = flags["bait_distance"] or 100000
+        local bait_cooldown = flags["bait_cooldown"] or 1
+        local bait_time = flags["bait_time"] or 0.1
+        local rad = math["rad"]
+        local cframe_angles = CFrame["Angles"]
+
+        create_connection(menu_references["bait_distance"]["on_slider_change"], function(value)
+            bait_distance = value
+        end)
+
+        create_connection(menu_references["bait_cooldown"]["on_slider_change"], function(value)
+            bait_cooldown = value
+        end)
+
+        create_connection(menu_references["bait_time"]["on_slider_change"], function(value)
+            bait_time = value
+        end)
+
+        -- A bait position is a point on a ring around the origin, mixed evenly
+        -- between 25k and the distance slider (which tops out at 350k), so the
+        -- flash sits far past anything the map can be aimed across. Vertical
+        -- stays shallow: the point only has to read as a real body to whatever
+        -- is looking for one. This is the flash itself: a bait is a point away
+        -- from the target, not an orbit around it.
+        local function random_bait_position()
+            local high = clamp(bait_distance, 25000, 350000)
+            local distance = 25000 + (high - 25000) * math_random()
+            local angle = math_random() * math["pi"] * 2
+
+            return cframe_new(vector3_new(math["cos"](angle) * distance, math_random(-200, 200), math["sin"](angle) * distance))
+        end
+
+        local sin, cos, tau = math["sin"], math["cos"], math["pi"] * 2
+        local last_bait_random = clock()
+        local bait_random_offset = nil
+
+        -- Vertical spiral, the same shape follow target runs: the loop is
+        -- vertical, its plane turns a fifteenth of a circle per loop, and the
+        -- ring widens to the full distance and back over eight loops.
+        local spiral_bait_offset = LPH_JIT_MAX(function(t, laps, distance)
+            local turns = t * laps
+            local angle = tau * (turns % 1)
+            local climb = (turns / 8) % 2
+
+            if climb > 1 then
+                climb = 2 - climb
+            end
+
+            local radius = distance * (0.3 + 0.7 * climb)
+            local side = sin(angle) * radius
+            local yaw = tau * ((turns / 15) % 1)
+
+            return vector3_new(cos(yaw) * side, cos(angle) * radius, sin(yaw) * side)
+        end)
+
+        -- The waiting-target chase: the flash point orbits the target at the
+        -- bait distance, running the shape follow target is set to. The anchor
+        -- carries the follow prediction, so the chase follows a moving target.
+        -- This is only the forcefield wait — the normal flash stays a far
+        -- point away from the target, not an orbit around it. "random spam"
+        -- keeps the point half of that style: its void half is a desync, not a
+        -- place a shot can leave from.
+        local function bait_chase_cframe()
+            local anchor = ragebot_target and get_follow_target_anchor(ragebot_target)
+
+            if not anchor then
+                return bait_position or cframe_new(random_bait_position())
+            end
+
+            local speed = flags["follow_target_speed"] or 75
+            local height = flags["follow_target_height"] or 0
+            local distance = clamp(bait_distance, 25000, 350000)
+
+            if follow_target_style_name == "spiral" then
+                -- speed 1..100% maps to 0.05..5 loops per second, as follow.
+                return cframe_new(anchor + spiral_bait_offset(clock(), speed * 0.05, distance), anchor)
+            elseif follow_target_style_name == "random" then
+                return cframe_new(anchor + vector3_new(math_random(-distance, distance), math_random(-distance, distance), math_random(-distance, distance)))
+            elseif follow_target_style_name == "random spam" then
+                local tick = clock()
+
+                if not bait_random_offset or tick - last_bait_random > 0.11 then
+                    last_bait_random = tick
+                    bait_random_offset = vector3_new(math_random(-distance, distance), math_random(-distance, distance), math_random(-distance, distance))
+                end
+
+                return cframe_new(anchor + bait_random_offset)
+            end
+
+            return cframe_angles(0, rad(360 * ((clock() * speed) % 1)), 0) * cframe_new(0, 0, distance) + (anchor + vector3_new(0, height, 0))
+        end
+
+        -- One flash: the body is put on the given point for a render step, then
+        -- back on the frame base. The point is kept for the shot: the packet
+        -- names its own origin, so a shot pulled while baited leaves from
+        -- there instead of the body.
+        local function flash_bait(hrp, cframe)
+            bait_shot_position = cframe["p"]
+
+            local old_velocity = hrp["Velocity"]
+            local old_linear_velocity = hrp["AssemblyLinearVelocity"]
+            local old_angular_velocity = hrp["AssemblyAngularVelocity"]
+            hrp["CFrame"] = cframe
+            render_stepped_wait(render_stepped)
+            hrp["CFrame"] = local_client_position
+            hrp["Velocity"] = old_velocity
+            hrp["AssemblyLinearVelocity"] = old_linear_velocity
+            hrp["AssemblyAngularVelocity"] = old_angular_velocity
+        end
+
+        local do_bait = LPH_JIT_MAX(function(dt, hrp)
+            -- A forced void owns the body: reloading, tabbed out or hurt are
+            -- exactly the frames the body has to be gone, so the bait cycle
+            -- stands down instead of flashing over the void. The state is
+            -- cleared too, so the panel shows the void, not a stale bait.
+            if void_hide_forcing then
+                bait_flashing = false
+                bait_waiting = false
+                bait_state_text = nil
+                bait_shot_position = nil
+                return
+            end
+
+            -- Bait only runs against a set ragebot target: the flash is there
+            -- to pull that target's aim off the body, and with no target set
+            -- there is nothing to pull. The shop walk and an aim step own the
+            -- body for longer than a flash, so those still pause it. Follow
+            -- target stands off for both halves of the cycle: bait_flashing
+            -- while the flash holds the body, bait_waiting while the void hold
+            -- does, so the two never write CFrame in the same frame.
+            if not hrp or purchasing or ragebot_force_position or ragebot_target == nil then
+                bait_flashing = false
+                bait_waiting = false
+                bait_state_text = nil
+                bait_shot_position = nil
+                return
+            end
+
+            -- A target inside spawn protection cannot be shot yet. With follow
+            -- target on, the bait holds the wait: the body chases the
+            -- protected target from the bait point, so the shot is ready the
+            -- moment the forcefield drops. Follow target's waiting branch
+            -- stands off because bait_flashing is set. With follow off the
+            -- void hold stays.
+            if ragebot_target[7] or spawn_guard["check"](ragebot_target) then
+                bait_flashing = false
+                bait_waiting = false
+                bait_state_text = nil
+
+                if flags["follow_target"] then
+                    bait_flashing = true
+                    bait_state_text = "baited"
+                    flash_bait(hrp, bait_chase_cframe())
+                else
+                    bait_shot_position = nil
+                    local old_velocity = hrp["Velocity"]
+                    in_void = true
+                    hrp["Velocity"] = vector3_zero
+                    hrp["CFrame"] = cframe_new(vector3_new(math_random() * 18000000000 - 9000000000, math_random(-400, 2147483647), math_random() * 18000000000 - 9000000000))
+                    render_stepped_wait(render_stepped)
+                    hrp["CFrame"] = local_client_position
+                    hrp["Velocity"] = old_velocity
+                end
+
+                return
+            end
+
+            local tick = clock()
+            local difference = tick - last_bait
+            -- Flash first, then wait: the cooldown is the gap after a flash,
+            -- not the whole cycle. At a low cooldown the old read let the
+            -- flash window swallow the cycle, so the state stuck on "baited"
+            -- and never showed the wait.
+            local cycle = bait_time + bait_cooldown
+
+            if difference > cycle then
+                last_bait = tick
+                bait_position = random_bait_position()
+                difference = 0
+            end
+
+            if difference < bait_time and bait_position then
+                bait_flashing = true
+                bait_waiting = false
+                bait_state_text = "baited"
+                flash_bait(hrp, bait_position)
+            else
+                bait_flashing = false
+                bait_shot_position = nil
+                bait_waiting = true
+
+                local remaining = math["max"](cycle - difference, 0)
+                local tenths = math["floor"](remaining * 10 + 0.5)
+                bait_state_text = "baiting(" .. math["floor"](tenths / 10) .. "." .. (tenths % 10) .. "s)"
+
+                -- "baiting" is a void hold: the body is gone for the cooldown,
+                -- not following the target. Follow target stands off on
+                -- bait_waiting, so nothing writes over this before the flash.
+                local old_velocity = hrp["Velocity"]
+                in_void = true
+                hrp["Velocity"] = vector3_zero
+                hrp["CFrame"] = cframe_new(vector3_new(math_random() * 18000000000 - 9000000000, math_random(-400, 2147483647), math_random() * 18000000000 - 9000000000))
+                render_stepped_wait(render_stepped)
+                hrp["CFrame"] = local_client_position
+                hrp["Velocity"] = old_velocity
+            end
+        end)
+
+        create_connection(menu_references["bait"]["on_toggle_change"], function(value)
+            for i = 1, #anti_aim do
+                if anti_aim[i] == do_bait then
+                    remove(anti_aim, i)
+                    break
+                end
+            end
+
+            if value then
+                last_bait = clock()
+                bait_position = nil
+                anti_aim[#anti_aim+1] = do_bait
+            else
+                bait_flashing = false
+                bait_waiting = false
+                bait_state_text = nil
+                bait_shot_position = nil
+            end
+        end)
+    end
+
     -- >> ( void hide )
 
     do
@@ -27435,7 +27756,6 @@ local backtrack_data = {}
         local void_hide_distance_max = flags["void_hide_distance_max"] or 9000000000
         local void_hide_distance_bias = "uniform"
         local void_hide_vertical_range = flags["void_hide_vertical_range"] or 2147483647
-        local void_hide_bait_min_distance = flags["void_hide_bait_min_distance"] or 0
         local void_hide_disable_when_target_selected = false
         local void_hide_disable_when_following_target = false
         local void_hide_disable_when_target_knocked = false
@@ -27499,38 +27819,12 @@ local backtrack_data = {}
             void_hide_vertical_range = value
         end)
 
-        create_connection(menu_references["void_hide_bait_min_distance"]["on_slider_change"], function(value)
-            void_hide_bait_min_distance = value
-        end)
-
         create_connection(menu_references["void_hide_type"]["on_dropdown_change"], function(value)
             void_hide_type = value[1] or void_hide_type
-
-            local is_bait = void_hide_type == "bait"
-            menu_references["void_hide_bait_distance"]:set_visible(is_bait)
-            menu_references["void_hide_bait_min_distance"]:set_visible(is_bait)
-            menu_references["void_hide_bait_time"]:set_visible(is_bait)
-            menu_references["void_hide_bait_cooldown"]:set_visible(is_bait)
-            menu_references["void_hide_distance_min"]:set_visible(not is_bait)
-            menu_references["void_hide_distance_max"]:set_visible(not is_bait)
-            menu_references["void_hide_distance_bias"]:set_visible(not is_bait)
-            menu_references["void_hide_vertical_range"]:set_visible(not is_bait)
         end)
-
-        local is_bait_initial = void_hide_type == "bait"
-        menu_references["void_hide_bait_distance"]:set_visible(is_bait_initial)
-        menu_references["void_hide_bait_min_distance"]:set_visible(is_bait_initial)
-        menu_references["void_hide_bait_time"]:set_visible(is_bait_initial)
-        menu_references["void_hide_bait_cooldown"]:set_visible(is_bait_initial)
-        menu_references["void_hide_distance_min"]:set_visible(not is_bait_initial)
-        menu_references["void_hide_distance_max"]:set_visible(not is_bait_initial)
-        menu_references["void_hide_distance_bias"]:set_visible(not is_bait_initial)
-        menu_references["void_hide_vertical_range"]:set_visible(not is_bait_initial)
 
         local cframe_angles = CFrame["Angles"]
         local rad = math["rad"]
-        local bait_position = nil
-        local last_bait = clock()
 
         -- Void corners sit further out than the old 1414 so the character is
         -- well past anything a target can aim at. The comeback table stays a
@@ -27621,18 +27915,6 @@ local backtrack_data = {}
             )
         end
 
-        local function random_bait_position(max_distance)
-            local low = math["min"](void_hide_bait_min_distance or 0, max_distance or 250)
-            local high = math["max"](void_hide_bait_min_distance or 0, max_distance or 250)
-            low = clamp(low, 0, 9000000000)
-            high = clamp(high, 0, 9000000000)
-
-            local distance = low + (high - low) * math_random()
-            local angle = math_random() * math["pi"] * 2
-
-            return vector3_new(math["cos"](angle) * distance, math_random(-200, 200), math["sin"](angle) * distance)
-        end
-
         local do_void_hide = LPH_JIT_MAX(function(dt, hrp)
             local humanoid = local_parts["Humanoid"]
 
@@ -27667,9 +27949,15 @@ local backtrack_data = {}
             if purchasing or (forced and flags["void_hide_exploit"] and flags["void_hide_stop_if_forced"]) or (disabled and not forced) then
                 -- This frame is not in the void, and a stale "in the void" is
                 -- read by the panel and by the stomp.
+                void_hide_forcing = false
                 in_void = false
                 return
             end
+
+            -- The force owns the body this frame: the bait cycle reads this
+            -- and stands down, so a reload is spent in the void instead of a
+            -- flash over it.
+            void_hide_forcing = forced
 
             if hrp and not ragebot_force_position then
                 local old_cframe = hrp["CFrame"]
@@ -27687,20 +27975,7 @@ local backtrack_data = {}
                         in_void = false
                     elseif do_void_hide then
                         in_void = true
-                        local fake_in_void = true
-                        if void_hide_type == "bait" then
-                            local bait_range = flags["void_hide_bait_distance"] or 250
-                            local difference = tick - last_bait
-                            if difference > 0.5 then
-                                last_bait = tick
-                                bait_position = cframe_new(random_bait_position(bait_range))
-                            elseif difference < flags["void_hide_bait_time"] and bait_position then
-                                fake_in_void = false
-                            else
-                                fake_in_void = true
-                            end
-                        elseif void_hide_type == "meta" then
-                            fake_in_void = false
+                        if void_hide_type == "meta" then
                             local diff = tick - last_meta_switch
                             if diff > 0.2 then
                                 if diff > 0.3 then
@@ -27718,49 +27993,13 @@ local backtrack_data = {}
                                 end
                                 hrp["CFrame"] = new_cframe
                             end
-                        end
-                        if fake_in_void then
+                        else
                             hrp["CFrame"] = cframe_new(random_void_position()) * cframe_angles(rad(math_random(1,359)), rad(math_random(1,359)), rad(math_random(1,359)))
                         end
                     end
                 elseif do_void_hide then
                     in_void = true
-                    local fake_in_void = true
-                    if void_hide_type == "bait" then
-                        local bait_range = flags["void_hide_bait_distance"] or 250
-                        local difference = tick - last_bait
-                        if difference > flags["void_hide_bait_cooldown"] then
-                            last_bait = tick
-                            bait_position = cframe_new(random_bait_position(bait_range))
-                        elseif difference < flags["void_hide_bait_time"] and bait_position then
-                            fake_in_void = false
-                            hrp["CFrame"] = bait_position + vector3_new(math_random(-void_hide_offset, void_hide_offset), math_random(-void_hide_offset, void_hide_offset), math_random(-void_hide_offset, void_hide_offset))
-                        elseif void_hide_type == "meta" then
-                            fake_in_void = false
-                            local diff = tick - last_meta_switch
-                            if diff > 0.2 then
-                                if diff > 0.35 then
-                                    last_meta_switch = tick
-                                end
-                                if diff < 0.21 then
-                                    diff = 0.21
-                                    new_cframe = new_cframe - vector3_new(0, 30, 0)
-                                end
-                                hrp["CFrame"] = new_cframe
-                            else
-                                if tick - last_meta_switch2 > 0.09 then
-                                    last_meta_switch2 = tick
-                                    new_cframe = cframe_new(offsets[math_random(1,#offsets)]*cframe_angles(rad(math_random(1,359)), rad(math_random(1,359)), rad(math_random(1,359))))
-                                end
-                                hrp["CFrame"] = new_cframe
-                            end
-                        else
-                            fake_in_void = true
-                        end
-                    end
-                    if fake_in_void then
-                        hrp["CFrame"] = cframe_new(random_void_position()) * cframe_angles(rad(math_random(1,359)), rad(math_random(1,359)), rad(math_random(1,359)))
-                    end
+                    hrp["CFrame"] = cframe_new(random_void_position()) * cframe_angles(rad(math_random(1,359)), rad(math_random(1,359)), rad(math_random(1,359)))
                 end
                 if not in_void then
                     hrp["CFrame"] = (old_cframe + vector3_new(math_random(-void_hide_offset, void_hide_offset), math_random(-void_hide_offset, void_hide_offset), math_random(-void_hide_offset, void_hide_offset)))*cframe_angles(rad(math_random(1,359)), rad(math_random(1,359)), rad(math_random(1,359)))
@@ -27784,6 +28023,7 @@ local backtrack_data = {}
             end
 
             in_void = false
+            void_hide_forcing = false
 
             if value then
                 anti_aim[#anti_aim+1] = do_void_hide
