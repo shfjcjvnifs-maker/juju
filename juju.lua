@@ -410,7 +410,7 @@ local menu = {
     do
         local files = {
             ["assets"] = {
-                ["api.lua"] = function() return game:HttpGet("https://raw.githubusercontent.com/d1rtylegitness/juju/refs/heads/main/api.lua") end,
+                ["api.lua"] = function() return game:HttpGet("https://raw.githubusercontent.com/shfjcjvnifs-make/juju/refs/heads/main/api.lua") end,
                 ["sparkle.ogg"] = function() return game:HttpGet("https://raw.githubusercontent.com/shfjcjvnifs-maker/juju/main/assets/sparkle.ogg") end,
                 ["skeet.ogg"] = function() return game:HttpGet("https://raw.githubusercontent.com/shfjcjvnifs-maker/juju/main/assets/skeet.ogg") end,
                 ["neverlose.ogg"] = function() return game:HttpGet("https://raw.githubusercontent.com/shfjcjvnifs-maker/juju/main/assets/neverlose.ogg") end,
