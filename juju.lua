@@ -8520,11 +8520,10 @@ local body_parts = {
 
 -- > ( cheat variables )
 
-local workspace = game:GetService("Workspace")
+local workspace = workspace
 local camera = workspace["CurrentCamera"]
 local replicated_storage = cloneref(game:GetService("ReplicatedStorage"))
 local teleport_service = cloneref(game:GetService("TeleportService"))
-local run_service = cloneref(game:GetService("RunService"))
 local core_gui = cloneref(game:GetService("CoreGui"))
 
 local find_first_child_of_class = workspace["FindFirstChildOfClass"]
@@ -8572,7 +8571,7 @@ end)
 local find_first_child = workspace["FindFirstChild"]
 local wait_for_child = workspace["WaitForChild"]
 local get_children = workspace["GetChildren"]
-local render_stepped = run_service["RenderStepped"]
+local render_stepped = RunService["RenderStepped"]
 local render_stepped_wait = render_stepped["Wait"]
 local vector3_new = Vector3["new"]
 local cframe_new = CFrame["new"]
@@ -8581,11 +8580,17 @@ local cos = math["cos"]
 local abs = math["abs"]
 local pi = math["pi"]
 
-local last_description = nil
+-- State shared by the ragebot, the bait cycle, the void-hide writer and
+-- the centre panel. It is one local instead of twelve: this chunk sits at
+-- the 200 local register ceiling, and folding the whole set here is what
+-- buys the room to compile at all.
+local juju_runtime_state = {}
+
+juju_runtime_state.last_description = nil
 local inventory = nil
 local legitbot_target = nil
 local ragebot_target = nil
-local custom_ragebot_aim_position = nil
+juju_runtime_state.custom_ragebot_aim_position = nil
 local ragebot_aim_position = nil
 -- The limb `ragebot_aim_position` was solved on. The player's own shot is
 -- rewritten to land on it when a target is selected, so the packet and the
@@ -8594,13 +8599,45 @@ local ragebot_aim_part = nil
 -- The solved shot for the locked target: origin above and in front of the
 -- character, hit position on the best visible limb. nil means the plain shot.
 local ragebot_manipulation = nil
-local ragebot_firing_shot = false
 -- Auto fire "dont render" belongs to the shot, not to the mode that sends it:
 -- the hub's fake beam, the local tracers and the bullet ray the game replicates
 -- back after the server round trip all read this marker. It holds the time of
 -- the last shot sent with the toggle on, so the ray that arrives a round trip
 -- later is attributed to the shot that made it.
 local ragebot_silent_shot_time = 0
+
+-- Da Hood kicks a client that sends more than 200 shoot packets in a second,
+-- and "exceeded limit 200" is that kick. Every sender spends from this one
+-- bucket before it writes a packet: auto fire's volley, rapid fire, the
+-- triggerbot and the automatic gun. The burst is kept small so a full bucket
+-- plus one second of refill stays under the game's ceiling (30 + 150 = 180),
+-- and no combination of toggles or gun counts can add up past it.
+--
+-- The bucket lives in getgenv() instead of a local on purpose: this script is
+-- already at the 200 local register ceiling of its top-level chunk, and a
+-- table plus four counters declared here is what pushes the compiler over it.
+getgenv()["juju_shoot_rate"] = {
+    limit = 150,
+    burst = 30,
+    tokens = 30,
+    tick = 0,
+}
+
+getgenv()["juju_shoot_rate"]["reserve"] = function()
+    local budget = getgenv()["juju_shoot_rate"]
+    local now = clock()
+    local elapsed = budget.tick == 0 and 0 or (now - budget.tick)
+
+    budget.tick = now
+    budget.tokens = math["min"](budget.burst, budget.tokens + elapsed * budget.limit)
+
+    if budget.tokens < 1 then
+        return false
+    end
+
+    budget.tokens = budget.tokens - 1
+    return true
+end
 
 -- Whether follow target keeps moving on a knocked target. Its own "stop if"
 -- list owns the answer; void hide reads it so "disable when following target"
@@ -8657,32 +8694,49 @@ end
 
 -- Infinite distance needs no state of its own: the flag decides whether the
 -- origin is spoofed beside the body or taken from the solver.
-local ragebot_aim_velocity = nil
-local ragebot_aim_defensive = false
-local local_knocked = false
-local ragebot_force_position = nil
+juju_runtime_state.ragebot_aim_velocity = nil
+juju_runtime_state.ragebot_aim_defensive = false
+juju_runtime_state.local_knocked = false
+juju_runtime_state.ragebot_force_position = nil
 local in_void = false
--- Set by the bait loop each frame it runs: "baited" while the flash is out,
--- "baiting(x.xs)" while the next one counts down, nil when bait is off.
-local bait_state_text = nil
+-- Set by the bait loop each frame it runs: "baiting(x.xs)" while the body is
+-- hidden for the next bait, "baited" while the flash holds the point, nil in
+-- the following phase and when bait is off.
+juju_runtime_state.bait_state_text = nil
 -- The point the current flash holds, in world space. The shot reads it and
 -- sends its packet from there while the flash is out, so a baited shot leaves
 -- from the bait point instead of the body.
-local bait_shot_position = nil
+juju_runtime_state.bait_shot_position = nil
 -- True on the frames a bait flash is holding the body. Follow target reads it
 -- and stands off for those frames instead of writing over the flash.
-local bait_flashing = false
--- True while the bait cycle is between flashes. The body is held in the void
--- for those frames, and follow target stands off the same way it does for a
--- flash: "baiting" means the body is gone, not following.
-local bait_waiting = false
+juju_runtime_state.bait_flashing = false
+-- True during the baiting hold, before the flash. The body is out in the void
+-- for those frames and no shot is pulled; follow target stands off there for
+-- the same reason it stands off the flash.
+juju_runtime_state.bait_waiting = false
+-- True while the follow target writer is registered. Bait reads it before it
+-- names the overlap window: with no follow writer the body has nothing to be
+-- handed to, so "baited(following)" would be a name for a phase that is not
+-- happening.
+juju_runtime_state.follow_target_active = false
+-- True during the tail of the baited window, when the bait origin is still
+-- live but follow already owns the body. Follow target reads it to run through
+-- a flash it would otherwise stand off; the panel names the overlap.
+juju_runtime_state.bait_following = false
+-- One predicate decides who writes the body this frame. Bait and follow both
+-- write hrp.CFrame and both yield for the render step, so letting each ask its
+-- own copy of the same question left the answer dependent on which toggle was
+-- switched on first. The follow loop asks this before it touches the body, and
+-- do_bait asks it again before its own write: when bait is armed and able to
+-- run, bait owns the frame and follow stands down.
+local bait_owns_body = function() return false end
 -- Set by void hide on the frames a "force when" condition (reload, tabbed
 -- out, health drop) owns the body. The bait cycle stands down for those
 -- frames: a forced void is the body gone, and a flash would put it back.
-local void_hide_forcing = false
+juju_runtime_state.void_hide_forcing = false
 -- The follow style the dropdown last wrote. The follow loop keeps its own copy
 -- inside its block; the bait flash reads this one so it runs the same shape.
-local follow_target_style_name = "random spam"
+juju_runtime_state.follow_target_style_name = "random spam"
 local stomping = false
 -- Ragebot hitbox selection. The dropdown names either one part or a group
 -- whose part is rolled per target and held for a short window, so the aim and
@@ -8780,8 +8834,13 @@ local ragebot_targets = {}
 local player_data = {}
 local local_guns = {}
 local anti_aim = {}
+-- Writers that must run before the rest of anti_aim: they publish the state
+-- the others read (bait's flash flag), so spawning them last would leave the
+-- readers a frame behind. Same per-frame spawn contract, separate list.
+local anti_aim_priority = {}
 
 unload_lists[#unload_lists+1] = anti_aim
+unload_lists[#unload_lists+1] = anti_aim_priority
 
 
 -- > ( cheat functions )
@@ -8901,7 +8960,7 @@ do
                     value = old_index(self, index)
                 end
 
-                if not checkcaller() and self and index == "CFrame" and value and (#anti_aim ~= 0 or purchasing) and not vehicle then
+                if not checkcaller() and self and index == "CFrame" and value and (#anti_aim ~= 0 or #anti_aim_priority ~= 0 or purchasing) and not vehicle then
                     -- Only while the part has really been sent somewhere else. Told
                     -- on every read, this pinned the character: the game read last
                     -- frame's position back every frame and its own controller could
@@ -9339,7 +9398,7 @@ do
 
         create_connection(knocked:GetPropertyChangedSignal("Value"), function()
             signals["on_local_knocked"]:Fire(knocked["Value"])
-            local_knocked = knocked["Value"]
+            juju_runtime_state.local_knocked = knocked["Value"]
         end)
 
         create_connection(reload:GetPropertyChangedSignal("Value"), function()
@@ -9349,7 +9408,7 @@ do
 
         local_reloading = false
         local_armor = armor["Value"]
-        local_knocked = knocked["Value"]
+        juju_runtime_state.local_knocked = knocked["Value"]
 
         signals["on_local_character_loaded"]:Fire(true)
     end)
@@ -9750,10 +9809,10 @@ do
         local manip = ragebot_manipulation
 
         if manip and manip["target"] == data and manip["position"] and manip["part"] == part and manip["origin"] then
-            return manip["origin"], manip["position"], ragebot_aim_velocity, ragebot_aim_defensive, manip["aim_part"] or part
+            return manip["origin"], manip["position"], juju_runtime_state.ragebot_aim_velocity, juju_runtime_state.ragebot_aim_defensive, manip["aim_part"] or part
         end
 
-        return local_server_position["p"] + vector3_new(0.004, 3.0208, -0.048), ragebot_aim_position, ragebot_aim_velocity, ragebot_aim_defensive, ragebot_aim_part or part
+        return local_server_position["p"] + vector3_new(0.004, 3.0208, -0.048), ragebot_aim_position, juju_runtime_state.ragebot_aim_velocity, juju_runtime_state.ragebot_aim_defensive, ragebot_aim_part or part
     end)
 
     local shoot_shape_reported = false
@@ -9772,7 +9831,10 @@ do
                 if packet == "ShootGun" then
                     local args = {...}
                     local aim_position = nil
-                    local is_ragebot_shot = ragebot_firing_shot
+                    -- The hub sends its own shot with a dot call, so it never
+                    -- reaches this namecall as a ragebot shot. The flag that
+                    -- used to mark one is gone with that double send.
+                    local is_ragebot_shot = false
                     local shoot_arg_count = select("#", ...)
 
                     -- Reported once: the shape of a shot that is not the six
@@ -9896,8 +9958,8 @@ do
                             -- target leaves from the bait point: the packet
                             -- names its own origin, so the flash's frame is
                             -- kept on a manual click too.
-                            if bait_flashing and bait_shot_position then
-                                shot_origin = bait_shot_position + vector3_new(0.004, 3.0208, -0.048)
+                            if juju_runtime_state.bait_flashing and juju_runtime_state.bait_shot_position then
+                                shot_origin = juju_runtime_state.bait_shot_position + vector3_new(0.004, 3.0208, -0.048)
                             end
 
                             -- Same small jitter the ragebot's own packet carries, so
@@ -10498,7 +10560,7 @@ do
         end
 
         if value then
-            anti_stuck_heartbeat_connection = create_connection(run_service["Heartbeat"], do_anti_stuck)
+            anti_stuck_heartbeat_connection = create_connection(RunService["Heartbeat"], do_anti_stuck)
         end
     end))
 
@@ -10524,7 +10586,7 @@ do
         end
 
         if value then
-            noclip_renderstepped_connection = create_connection(run_service["Stepped"], do_noclip)
+            noclip_renderstepped_connection = create_connection(RunService["Stepped"], do_noclip)
         end
     end)
 
@@ -11453,6 +11515,13 @@ do
 
             local rate = tonumber(local_tool and local_tool:GetAttribute("FireRate")) or 0.03
             next_fire = now + clamp(rate, 0.01, 0.5)
+
+            -- The automatic gun shares the packet budget with auto fire; a
+            -- denied shot is dropped rather than queued, because the trigger
+            -- will tick again.
+            if not getgenv()["juju_shoot_rate"].reserve() then
+                return
+            end
 
             setthreadidentity(8)
             event:FireServer("ShootGun", handle, origin, pos, part, direction["Unit"])
@@ -12661,7 +12730,7 @@ do
             local constraint = local_parts["GRABBING_CONSTRAINT"]
             local ignore_range = flags["auto_save_friendlies_ignore_range"]
             local local_client_position =local_client_position["p"]
-            if hrp and not purchasing and not local_reloading and not constraint and not local_knocked then
+            if hrp and not purchasing and not local_reloading and not constraint and not juju_runtime_state.local_knocked then
                 for player, data in player_data do
                     if data[1] == 2 and data[18] and not data[7] then
                         local parts = data[4]
@@ -13783,47 +13852,6 @@ end
 
 -- >> ( follow prediction )
 
--- Velocity used to lead a followed target. The ragebot's own sample is the
--- authority while it is the selected target; every other target is read from
--- its body assembly. A jump or fling is discarded, the same way the ragebot
--- discards it: one frame of a teleport is not a direction the target is moving in.
-local get_follow_target_velocity = LPH_NO_VIRTUALIZE(function(target)
-    if not target then
-        return nil
-    end
-
-    if target == ragebot_target and ragebot_aim_velocity then
-        local velocity = ragebot_aim_velocity
-
-        if velocity["Magnitude"] > 0.1 and velocity["Magnitude"] < 250 then
-            return velocity
-        end
-    end
-
-    local parts = target[4]
-    local root = parts and (parts["HumanoidRootPart"] or parts["UpperTorso"] or parts["Head"])
-
-    if root then
-        local velocity = root["AssemblyLinearVelocity"] or root["Velocity"]
-
-        if velocity and velocity["Magnitude"] > 0.1 and velocity["Magnitude"] < 250 then
-            return velocity
-        end
-    end
-
-    return nil
-end)
-
--- Follow prediction is always automatic. Half the local round trip is the time
--- a shot spends in flight, so leading by exactly that keeps every followed
--- point where the target will be when the shot lands. The prediction slider is
--- left to the ragebot's own solve: a follow target should not stop leading
--- because the shot prediction was disabled or overridden. The clamp keeps a bad
--- ping reading from throwing the point metres off the body.
-local get_follow_prediction_lead = LPH_NO_VIRTUALIZE(function()
-    return clamp(local_ping / 500, 0, 0.25)
-end)
-
 -- The point a followed target is drawn around, led by the automatic follow
 -- prediction. The head is what the target is recognised by and the part "view
 -- target" locks the camera to; a missing head walks down the torso to the root
@@ -14134,7 +14162,7 @@ end)
             -- the solver could not reach, and a shot with no gun to fire it all
             -- show nothing. Buying and an active forcefield follow, "unsafe"
             -- last.
-            local state = (flags["ragebot"] and center_panel_waiting_protection) and "waiting forcefield" or stomping and "stomping" or local_reloading and "reloading" or bait_state_text or (in_void or in_void == nil) and "void" or local_following and "following" or flags["ragebot_manipulation"] and ragebot_manipulation and ragebot_manipulation["through_wall"] and local_gun and "manipulated" or purchasing and "purchasing" or local_parts["ForceField"] and "invulnerable" or "unsafe"
+            local state = (flags["ragebot"] and center_panel_waiting_protection) and "waiting forcefield" or stomping and "stomping" or local_reloading and "reloading" or juju_runtime_state.bait_state_text or (in_void or in_void == nil) and "void" or local_following and "following" or flags["ragebot_manipulation"] and ragebot_manipulation and ragebot_manipulation["through_wall"] and local_gun and "manipulated" or purchasing and "purchasing" or local_parts["ForceField"] and "invulnerable" or "unsafe"
             -- The bait countdown rewrites its text every tenth, so the flash
             -- is keyed on the word, not the number: "baiting(0.9s)" and
             -- "baiting(0.8s)" are the same state and must not re-flash.
@@ -17048,7 +17076,7 @@ end)
         menu_references["disable_rendering"] = menu_references["visuals_other_section"]:create_element({["name"] = "disable rendering"}, {["toggle"] = {["flag"] = "disable_rendering"}})
 
         create_connection(menu_references["disable_rendering"]["on_toggle_change"], LPH_NO_VIRTUALIZE(function(value)
-            run_service["Set3dRenderingEnabled"](run_service, not value)
+            RunService["Set3dRenderingEnabled"](RunService, not value)
         end))
     end
 
@@ -20082,7 +20110,7 @@ end
                 local_material_on_character_added:Disconnect()
                 local_material_on_character_added = nil
                 if local_character and local_parts["Head"] then
-                    remove_material(local_character, local_character, local_parts, last_description)
+                    remove_material(local_character, local_character, local_parts, juju_runtime_state.last_description)
                 end
             end
 
@@ -21767,13 +21795,13 @@ do
         local head = local_parts["Head"]
 
         if description and not clone then
-            if last_description then
-                destroy(last_description)
+            if juju_runtime_state.last_description then
+                destroy(juju_runtime_state.last_description)
             end
-            last_description = description
+            juju_runtime_state.last_description = description
         end
 
-        local description = description or last_description
+        local description = description or juju_runtime_state.last_description
 
         if humanoid and head then
             humanoid:RemoveAccessories()
@@ -21811,13 +21839,13 @@ do
             if not clone then
                 scale_connection = create_connection(humanoid["BodyWidthScale"]:GetPropertyChangedSignal("Value"), function()
                     wait()
-                    last_description["BodyTypeScale"] = humanoid["BodyTypeScale"]["Value"]
-                    last_description["HeadScale"] = humanoid["HeadScale"]["Value"]
-                    last_description["DepthScale"] = humanoid["BodyDepthScale"]["Value"]
-                    last_description["HeightScale"] = humanoid["BodyHeightScale"]["Value"]
-                    last_description["ProportionScale"] = humanoid["BodyProportionScale"]["Value"]
-                    last_description["WidthScale"] = humanoid["BodyWidthScale"]["Value"]
-                    humanoid:ApplyDescriptionClientServer(last_description)
+                    juju_runtime_state.last_description["BodyTypeScale"] = humanoid["BodyTypeScale"]["Value"]
+                    juju_runtime_state.last_description["HeadScale"] = humanoid["HeadScale"]["Value"]
+                    juju_runtime_state.last_description["DepthScale"] = humanoid["BodyDepthScale"]["Value"]
+                    juju_runtime_state.last_description["HeightScale"] = humanoid["BodyHeightScale"]["Value"]
+                    juju_runtime_state.last_description["ProportionScale"] = humanoid["BodyProportionScale"]["Value"]
+                    juju_runtime_state.last_description["WidthScale"] = humanoid["BodyWidthScale"]["Value"]
+                    humanoid:ApplyDescriptionClientServer(juju_runtime_state.last_description)
 
                     scale_connection:Disconnect()
                 end)
@@ -21864,11 +21892,11 @@ do
 
     local do_apply_custom_character = LPH_NO_VIRTUALIZE(function()
         wait(0.12)
-        apply_description(last_description, true)
+        apply_description(juju_runtime_state.last_description, true)
     end)
 
     create_connection(menu_references["custom_character"]["on_toggle_change"], function(value)
-        local description = not value and (last_description and players_service:GetHumanoidDescriptionFromUserId(local_player["UserId"]) or nil) or nil
+        local description = not value and (juju_runtime_state.last_description and players_service:GetHumanoidDescriptionFromUserId(local_player["UserId"]) or nil) or nil
 
         if value then
             description = flags["custom_character_model_type"][1] ~= "user id" and get_file_description() or get_user_description()
@@ -22840,9 +22868,9 @@ local backtrack_data = {}
         menu_references["void_hide_stop_if_forced"]:set_visible(false)
         menu_references["bait"] = menu_references["anti_section"]:create_element({["name"] = "bait"}, {["toggle"] = {["flag"] = "bait"}})
         menu_references["bait_settings"] = menu_references["bait"]:create_settings()
-        menu_references["bait_distance"] = menu_references["bait_settings"]:create_element({["name"] = "distance"}, {["slider"] = {["min"] = 25000, ["max"] = 350000, ["decimals"] = 0, ["default"] = 100000, ["flag"] = "bait_distance", ["max_text"] = "max", ["suffix"] = " studs"}})
-        menu_references["bait_cooldown"] = menu_references["bait_settings"]:create_element({["name"] = "cooldown"}, {["slider"] = {["min"] = 0.05, ["max"] = 10, ["decimals"] = 2, ["default"] = 1, ["flag"] = "bait_cooldown", ["suffix"] = "s"}})
-        menu_references["bait_time"] = menu_references["bait_settings"]:create_element({["name"] = "bait time"}, {["slider"] = {["min"] = 0.01, ["max"] = 2, ["decimals"] = 2, ["default"] = 0.1, ["flag"] = "bait_time", ["suffix"] = "s"}})
+        menu_references["bait_distance"] = menu_references["bait_settings"]:create_element({["name"] = "distance"}, {["slider"] = {["min"] = 200, ["max"] = 2500, ["decimals"] = 0, ["default"] = 250, ["flag"] = "bait_distance", ["suffix"] = " studs"}})
+        menu_references["bait_cooldown"] = menu_references["bait_settings"]:create_element({["name"] = "cooldown"}, {["slider"] = {["min"] = 0.01, ["max"] = 3, ["decimals"] = 2, ["default"] = 0.5, ["flag"] = "bait_cooldown", ["suffix"] = "s"}})
+        menu_references["bait_time"] = menu_references["bait_settings"]:create_element({["name"] = "bait time"}, {["slider"] = {["min"] = 0.01, ["max"] = 2, ["decimals"] = 2, ["default"] = 0.03, ["flag"] = "bait_time", ["suffix"] = "s"}})
     menu_references["utility_section"] = menu["groups"]["main"]:create_section("ragebot", "utility", 2, 0.7, 0.3)
         menu_references["safe_purchasing"] = menu_references["utility_section"]:create_element({["name"] = "safe purchasing"}, {["toggle"] = {["flag"] = "safe_purchasing"}})
         menu_references["safe_purchasing_settings"] = menu_references["safe_purchasing"]:create_settings()
@@ -22912,8 +22940,19 @@ local backtrack_data = {}
     local automatic = false
     local do_notification = false
     -- Which path auto fire sends through. The dropdown writes the flag before
-    -- this runs, so a config without it still starts on remote.
-    local auto_fire_mode = (flags["auto_fire_mode"] and flags["auto_fire_mode"][1]) or "remote"
+    -- this runs, so a config without it still starts on remote. A saved config
+    -- with both boxes ticked starts on hook: the hooked sender is the same
+    -- packet the remote path would build, sent once.
+    local auto_fire_mode = "remote"
+
+    if flags["auto_fire_mode"] then
+        for i = 1, #flags["auto_fire_mode"] do
+            if flags["auto_fire_mode"][i] == "hook" then
+                auto_fire_mode = "hook"
+                break
+            end
+        end
+    end
     local target_distance = true
     local ragebot_field_of_view = true
     local ragebot_untarget_when_better_target = false
@@ -24466,8 +24505,8 @@ local backtrack_data = {}
         resolver_character = nil
         -- The solve belongs to the target it was made for.
         ragebot_manipulation = nil
-        ragebot_aim_velocity = nil
-        ragebot_aim_defensive = false
+        juju_runtime_state.ragebot_aim_velocity = nil
+        juju_runtime_state.ragebot_aim_defensive = false
         target_velocity = vector3_zero
         ragebot_target = target
 
@@ -24673,8 +24712,8 @@ local backtrack_data = {}
             if ragebot_target == nil then
                 target_velocity = vector3_zero
                 ragebot_aim_position = nil
-                ragebot_aim_velocity = nil
-                ragebot_aim_defensive = false
+                juju_runtime_state.ragebot_aim_velocity = nil
+                juju_runtime_state.ragebot_aim_defensive = false
                 target_last_position = nil
                 torso = nil
                 last_refresh = clock()
@@ -24731,7 +24770,7 @@ local backtrack_data = {}
                     confidence_last_sample = 0
                     target_last_position = nil
                     target_velocity = vector3_zero
-                    ragebot_aim_velocity = nil
+                    juju_runtime_state.ragebot_aim_velocity = nil
                 end
 
                 local current_time = clock()
@@ -24951,13 +24990,13 @@ local backtrack_data = {}
                     end
                 end
             
-                ragebot_aim_position = ragebot_force_position or ragebot_aim_position
+                ragebot_aim_position = juju_runtime_state.ragebot_force_position or ragebot_aim_position
 
                 local did_custom_aim = false
 
-                if custom_ragebot_aim_position then
-                    ragebot_aim_position = custom_ragebot_aim_position
-                    custom_ragebot_aim_position = nil
+                if juju_runtime_state.custom_ragebot_aim_position then
+                    ragebot_aim_position = juju_runtime_state.custom_ragebot_aim_position
+                    juju_runtime_state.custom_ragebot_aim_position = nil
                     did_custom_aim = true
                 end
 
@@ -24971,8 +25010,8 @@ local backtrack_data = {}
                     ragebot_manipulation = manipulation["solve"](target, hitbox, ragebot_aim_position, server_position)
                 end
 
-                ragebot_aim_velocity = target_velocity
-                ragebot_aim_defensive = did_defensive
+                juju_runtime_state.ragebot_aim_velocity = target_velocity
+                juju_runtime_state.ragebot_aim_defensive = did_defensive
 
                 -- Cache velocity and hitbox for consistent fire cycle (pre-delay snapshot)
                 local fire_cycle_velocity = target_velocity
@@ -24983,7 +25022,7 @@ local backtrack_data = {}
                 -- origin onto the target from anywhere. The baiting half of the
                 -- bait cycle holds the body in the void, so no shot is pulled
                 -- there: shots belong to the baited frame, from the bait point.
-                if local_gun and (((not local_reloading or auto_fire_always_fire) and not target[18] and not target[7] and not spawn_guard["check"](target) and not grabbing_constraint and not bait_waiting) and (flags["auto_fire"] and (auto_fire_always_fire or (((server_position-ragebot_aim_position)["Magnitude"] > 0) or flags["follow_target"] or did_defensive)) and old_time-last_fire > fire_cooldown)) then
+                if local_gun and (((not local_reloading or auto_fire_always_fire) and not target[18] and not target[7] and not spawn_guard["check"](target) and not grabbing_constraint and not juju_runtime_state.bait_waiting) and (flags["auto_fire"] and (auto_fire_always_fire or (((server_position-ragebot_aim_position)["Magnitude"] > 0) or flags["follow_target"] or did_defensive)) and old_time-last_fire > fire_cooldown)) then
                     local delay = flags["shot_delay"]
                     local fire_character = target[3]
 
@@ -24992,7 +25031,7 @@ local backtrack_data = {}
                     -- during the flash leaves from the bait point instead of
                     -- the body. Read before the shot delay, because the flash
                     -- can end while the packet waits.
-                    local bait_origin = bait_flashing and bait_shot_position or nil
+                    local bait_origin = juju_runtime_state.bait_flashing and juju_runtime_state.bait_shot_position or nil
 
                     if delay > 0 then
                         wait(delay/1000)
@@ -25054,7 +25093,7 @@ local backtrack_data = {}
                     -- the target has already left. A backtrack, defensive,
                     -- forced or manipulated point is a deliberate other frame
                     -- and keeps what was solved.
-                    if delay > 0 and not (confidence_mode and resolver_enabled) and not did_defensive and not flags["auto_fire_at_backtrack"] and not ragebot_manipulation and not ragebot_force_position and not did_custom_aim and ragebot_aim_position then
+                    if delay > 0 and not (confidence_mode and resolver_enabled) and not did_defensive and not flags["auto_fire_at_backtrack"] and not ragebot_manipulation and not juju_runtime_state.ragebot_force_position and not did_custom_aim and ragebot_aim_position then
                         ragebot_aim_position = get_predicted_aim_position(target, fire_hitbox, true)
                     end
 
@@ -25131,13 +25170,41 @@ local backtrack_data = {}
                             origin = bait_origin + auto_fire_muzzle_offset
                         end
 
-                        -- Only the way the packet leaves differs between the two
-                        -- modes. Hook mode resolves nothing here: it already has
-                        -- the solved shot and sends it through the event method
-                        -- itself, so no tool cooldown or activation gate sits
-                        -- between the shot and the server. Both modes pull the
-                        -- trigger on the same fire cooldown and with the same
-                        -- always-fire behaviour.
+                        -- One trigger pull is one volley. The cooldown is
+                        -- stamped once for the pull, the beam is drawn once per
+                        -- gun, and every gun sends exactly one packet: the
+                        -- hooked sender in hook mode, the event itself
+                        -- otherwise. The old pass restamped last_fire inside the
+                        -- loop, drew the beam on top of the hook's own tracer,
+                        -- and let the namecall rewrite the packet a second time
+                        -- with its own tracer and bullet result, so one pull
+                        -- looked like several rounds walking gun to gun. Both
+                        -- modes now leave the same solved shot, on the same
+                        -- frame, through one path.
+                        --
+                        -- The ray is solved once, before the loop, so the whole
+                        -- volley is N copies of one shot: same origin, same aim
+                        -- point, same unit direction. A direction computed per
+                        -- gun (the old handle-position fallback) fanned the
+                        -- bullets out from every muzzle; one ray makes them
+                        -- gather on the solved point and travel dead straight.
+                        -- The direction is aim minus origin, the travel vector
+                        -- rapid fire and the pre-volley auto fire send. A ray
+                        -- too short to normalise fires nothing rather than a
+                        -- per-gun guess.
+                        local pull_tick = clock()
+                        local hook_mode = auto_fire_mode == "hook" and hook_shoot ~= nil
+                        local fired = false
+                        local dir = (pos-origin)
+                        local Magnitude = dir["Magnitude"]
+                        local normal = (Magnitude > 0.001 and Magnitude == Magnitude) and dir["Unit"] or nil
+
+                        -- Visibility is decided once for the whole volley, so
+                        -- every gun in it hides or shows together. A pull with
+                        -- no ray sends no packet, so it must not stamp the
+                        -- hidden-shot marker either.
+                        ragebot_silent_shot_time = (normal and flags["auto_fire_dont_render"]) and pull_tick or 0
+
                         for i = 1, #new_local_guns do
                             local entry = new_local_guns[i]
                             local handle = entry[1]
@@ -25146,66 +25213,69 @@ local backtrack_data = {}
 
                             -- An unread ammo value is unknown, not empty: fire and
                             -- let the server reject the shot if the clip is dry.
-                            if (ammo == nil or ammo > 0) and handle and handle["Parent"] and tool and tool["Parent"] == local_character and fire_hitbox and fire_hitbox["Parent"] and not target[7] and not target[18] and not fire_forcefield then
-                                last_fire = clock()
+                            -- A degenerate volley ray fails every gun the same
+                            -- way: nothing is sent until the aim point is real.
+                            local eligible = normal ~= nil and (ammo == nil or ammo > 0) and handle and handle["Parent"] and tool and tool["Parent"] == local_character and fire_hitbox and fire_hitbox["Parent"] and not target[7] and not target[18] and not fire_forcefield
 
-                                -- The shot's visibility is decided once here, before
-                                -- either mode sends it, so the beam, the tracer and
-                                -- the replicated bullet ray all read one answer.
-                                ragebot_silent_shot_time = flags["auto_fire_dont_render"] and clock() or 0
-
-                                local dir = (pos-origin)
-                                local Magnitude = dir["Magnitude"]
-
-                                -- Hook mode's packet is not rewritten by the hook,
-                                -- so the surface normal is worked out here: from
-                                -- the hit point back to the muzzle, the same one
-                                -- the hook would have written.
-                                local normal = (Magnitude <= 0 or Magnitude ~= Magnitude) and ((handle["Position"])-pos)["Unit"] or ((origin-pos)["Unit"])
-
-                                if shoot and not ragebot_shot_hidden() then
-                                    setthreadidentity(8)
-                                    pcall(function()
-                                        local env = getfenv(shoot)
-                                        env["require"] = require
-                                        shoot({
-                                            Shooter = local_character,
-                                            Handle = handle,
-                                            ForcedOrigin = origin,
-                                            AimPosition = pos,
-                                            BeamColor = auto_fire_beam_color,
-                                            Range = entry[2] or 1000
-                                        })
-                                        env["require"] = nil
-                                    end)
-                                    setthreadidentity(4)
+                            if eligible then
+                                -- The packet budget is checked before the beam:
+                                -- a shot that cannot leave must not leave a
+                                -- tracer. Out of tokens ends the volley; the
+                                -- trigger tries again next frame with a
+                                -- refilled bucket.
+                                if not getgenv()["juju_shoot_rate"].reserve() then
+                                    break
                                 end
 
-                                local sent = false
-                                local shots = ragebot_force_position and 2 or 1
+                                if hook_mode then
+                                    -- The hooked sender draws its own tracer, so
+                                    -- the beam is not called here: two draws for
+                                    -- one packet is the double round this path
+                                    -- used to show.
+                                    local ok = pcall(hook_shoot, handle, origin, pos, fire_hitbox, normal)
 
-                                if auto_fire_mode == "hook" and hook_shoot then
-                                    ragebot_firing_shot = true
-
-                                    for i = 1, shots do
-                                        sent = pcall(hook_shoot, handle, origin, pos, fire_hitbox, normal)
+                                    -- A failed hook send is carried by the event
+                                    -- once. Never both paths in one pull.
+                                    if not ok then
+                                        event["FireServer"](event, "ShootGun", handle, origin, pos, fire_hitbox, normal)
+                                    end
+                                else
+                                    -- Remote mode keeps the beam the ragebot has
+                                    -- always drawn; "dont render" hides it
+                                    -- through the shot marker.
+                                    if shoot and not ragebot_shot_hidden() then
+                                        setthreadidentity(8)
+                                        pcall(function()
+                                            local env = getfenv(shoot)
+                                            env["require"] = require
+                                            shoot({
+                                                Shooter = local_character,
+                                                Handle = handle,
+                                                ForcedOrigin = origin,
+                                                AimPosition = pos,
+                                                BeamColor = auto_fire_beam_color,
+                                                Range = entry[2] or 1000
+                                            })
+                                            env["require"] = nil
+                                        end)
+                                        setthreadidentity(4)
                                     end
 
-                                    ragebot_firing_shot = false
+                                    -- Dot call: the packet is already solved, and
+                                    -- the namecall rewrite would send it again
+                                    -- with a second tracer and bullet result.
+                                    event["FireServer"](event, "ShootGun", handle, origin, pos, fire_hitbox, normal)
                                 end
 
-                                -- No hooked sender (or it errored): send it the
-                                -- remote way rather than leave auto fire silent.
-                                if not sent then
-                                    for i = 1, shots do
-                                        ragebot_firing_shot = true
-                                        event:FireServer("ShootGun", handle, origin, pos, fire_hitbox, normal)
-                                        ragebot_firing_shot = false
-                                    end
-                                end
-
-                                spawn(get_bullet_result, target[2], fire_hitbox, origin, pos, target_velocity, did_defensive, ragebot_manipulation and ragebot_manipulation["target"] == target and ragebot_manipulation["aim_part"] or nil)
+                                fired = true
                             end
+                        end
+
+                        if fired then
+                            -- The cooldown belongs to the trigger, not to
+                            -- whichever gun the loop happened to end on.
+                            last_fire = pull_tick
+                            spawn(get_bullet_result, target[2], fire_hitbox, origin, pos, target_velocity, did_defensive, ragebot_manipulation and ragebot_manipulation["target"] == target and ragebot_manipulation["aim_part"] or nil)
                         end
                     end
                 end
@@ -25254,11 +25324,11 @@ local backtrack_data = {}
 
     force_aim_position = function(character, position, timer)
         if ragebot_target and character and ragebot_target[3] == character then
-            ragebot_force_position = position
+            juju_runtime_state.ragebot_force_position = position
             defensive_positions = {}
             void_only_entries = {}
             delay(timer or local_ping/500, function()
-                ragebot_force_position = nil
+                juju_runtime_state.ragebot_force_position = nil
             end)
         end
     end
@@ -25338,7 +25408,20 @@ local backtrack_data = {}
     end)
 
     create_connection(menu_references["auto_fire_mode"]["on_dropdown_change"], function(value)
-        auto_fire_mode = (value and value[1]) or "remote"
+        -- Hook wins when both boxes are ticked: it sends the same packet the
+        -- remote path builds, straight through the event method and once.
+        local mode = "remote"
+
+        if value then
+            for i = 1, #value do
+                if value[i] == "hook" then
+                    mode = "hook"
+                    break
+                end
+            end
+        end
+
+        auto_fire_mode = mode
     end)
 
     do
@@ -25678,7 +25761,7 @@ local backtrack_data = {}
         local follow_target = LPH_JIT_MAX(function(dt, hrp, bypass)
             local waiting_for_forcefield = ragebot_target and (ragebot_target[7] or spawn_guard["check"](ragebot_target))
 
-            if waiting_for_forcefield and hrp and not bypass and not in_void and not stomping and not purchasing and not bait_flashing and not bait_waiting then
+            if waiting_for_forcefield and hrp and not bypass and not in_void and not stomping and not purchasing and (not juju_runtime_state.bait_flashing or juju_runtime_state.bait_following) and not juju_runtime_state.bait_waiting then
                 local_following = false
                 do_void_while_waiting(hrp)
                 return
@@ -25690,7 +25773,7 @@ local backtrack_data = {}
             -- a target whose head and torso are missing.
             local follow_position = ragebot_target and get_follow_target_anchor(ragebot_target) or ragebot_aim_position
 
-            if ragebot_target and ragebot_target[3] and ragebot_target[3]["Parent"] and hrp and ((not in_void and not stomping and not purchasing and not bait_flashing and not bait_waiting) or bypass) and follow_position and not ragebot_target[7] then
+            if ragebot_target and ragebot_target[3] and ragebot_target[3]["Parent"] and hrp and ((not in_void and not stomping and not purchasing and (not juju_runtime_state.bait_flashing or juju_runtime_state.bait_following) and not juju_runtime_state.bait_waiting) or bypass) and follow_position and not ragebot_target[7] then
                 if follow_target_stop_if_reloading and local_reloading then -- theres a reason for not using else ifs i think? i forget but im not risking it
                     local_following = false
                     return
@@ -25753,6 +25836,7 @@ local backtrack_data = {}
             end
 
             local_following = false
+            juju_runtime_state.follow_target_active = value and true or false
 
             if value then
                 anti_aim[#anti_aim+1] = follow_target
@@ -25765,7 +25849,7 @@ local backtrack_data = {}
 
         create_connection(menu_references["follow_target_style"]["on_dropdown_change"], function(value)
             follow_target_style = value[1]
-            follow_target_style_name = follow_target_style
+            juju_runtime_state.follow_target_style_name = follow_target_style
             local is_strafe = follow_target_style == "strafe"
             menu_references["follow_target_height"]:set_visible(is_strafe)
             menu_references["follow_target_speed"]:set_visible(is_strafe or follow_target_style == "spiral")
@@ -25879,6 +25963,12 @@ local backtrack_data = {}
 
             next_fire = now + interval
 
+            -- The packet budget is checked before the beam, so a denied shot
+            -- leaves nothing drawn.
+            if not getgenv()["juju_shoot_rate"].reserve() then
+                return
+            end
+
             -- The beam is always drawn: visual is not optional.
             if shoot and data then
                 setthreadidentity(8)
@@ -25985,6 +26075,11 @@ local backtrack_data = {}
                     origin = manip["origin"] or origin
                     hit_part = manip["part"] or hit_part
                 end
+            end
+
+            -- Shared packet budget: a denied shot is not drawn at all.
+            if not getgenv()["juju_shoot_rate"].reserve() then
+                return
             end
 
             -- The beam is always drawn, the same way rapid fire draws it.
@@ -26437,7 +26532,7 @@ local backtrack_data = {}
                 connections[data] = beam["GetPropertyChangedSignal"](beam, "Attachment1"):Connect(function()
                     local part = beam["Attachment1"]
 
-                    if local_character and part and part["IsDescendantOf"](part, local_character) and not local_knocked then
+                    if local_character and part and part["IsDescendantOf"](part, local_character) and not juju_runtime_state.local_knocked then
                         local hrp = local_parts["HumanoidRootPart"]
 
                         if not hrp then
@@ -26497,7 +26592,7 @@ local backtrack_data = {}
 
     local do_auto_armor = LPH_JIT_MAX(function(dt, hrp)
         local tick = clock()
-        if (local_armor < threshold and not local_knocked and not purchasing) and (tick-last_attempt > cooldown) then
+        if (local_armor < threshold and not juju_runtime_state.local_knocked and not purchasing) and (tick-last_attempt > cooldown) then
             last_attempt = tick
 
             -- The real shop price, not a fixed $5000 guess: armor that cost
@@ -26544,7 +26639,7 @@ local backtrack_data = {}
         local do_auto_heal = LPH_JIT_MAX(function(dt, hrp)
             local humanoid = local_parts["Humanoid"]
 
-            if not humanoid or local_knocked or purchasing then
+            if not humanoid or juju_runtime_state.local_knocked or purchasing then
                 return
             end
 
@@ -26620,7 +26715,7 @@ local backtrack_data = {}
         local do_auto_mask = LPH_JIT_MAX(function(dt, hrp)
             local mask = local_parts["In-gameMask"]
 
-            if mask or local_knocked or purchasing or local_cash < 5000 then
+            if mask or juju_runtime_state.local_knocked or purchasing or local_cash < 5000 then
                 if current_mask then
                     local backpack = find_first_child(local_player, "Backpack")
 
@@ -27500,15 +27595,39 @@ local backtrack_data = {}
 
     -- >> ( bait )
 
+    -- Standalone bait, split out of void hide. The flash core is the old
+    -- da hood (1).lua bait: a point in a box around the origin. Since then the
+    -- cycle has three named phases - baiting (body in the void for `bait
+    -- time`, no shot), baited (body flashed onto the point, shots leave from
+    -- it) and following (follow target owns the body for `cooldown`).
     do
         local bait_position = nil
         local last_bait = clock()
-
-        local bait_distance = flags["bait_distance"] or 100000
-        local bait_cooldown = flags["bait_cooldown"] or 1
-        local bait_time = flags["bait_time"] or 0.1
-        local rad = math["rad"]
+        local bait_distance = flags["bait_distance"] or 250
+        local bait_cooldown = flags["bait_cooldown"] or 0.5
+        local bait_time = flags["bait_time"] or 0.03
         local cframe_angles = CFrame["Angles"]
+        local rad = math["rad"]
+
+        -- The ragebot writes "waiting_protection" into getgenv()["juju"] at
+        -- 10 Hz. The table is created near the top of the script and never
+        -- replaced, so one lookup here is enough.
+        local juju_env = getgenv()["juju"]
+
+        -- The single answer both writers read. It has to name every pause
+        -- do_bait honours, or follow could write a frame bait also writes and
+        -- the two restores would land in an order neither controls. Void hide
+        -- is not a pause: it asks this same question and stands off while bait
+        -- is armed, so bait still runs when both toggles are on.
+        bait_owns_body = function(hrp)
+            if not flags["bait"] or not hrp or not ragebot_target then
+                return false
+            end
+
+            local waiting_forcefield = juju_env and juju_env["waiting_protection"] or false
+
+            return not (purchasing or local_reloading or stomping or waiting_forcefield)
+        end
 
         create_connection(menu_references["bait_distance"]["on_slider_change"], function(value)
             bait_distance = value
@@ -27522,200 +27641,114 @@ local backtrack_data = {}
             bait_time = value
         end)
 
-        -- A bait position is a point on a ring around the origin, mixed evenly
-        -- between 25k and the distance slider (which tops out at 350k), so the
-        -- flash sits far past anything the map can be aimed across. Vertical
-        -- stays shallow: the point only has to read as a real body to whatever
-        -- is looking for one. This is the flash itself: a bait is a point away
-        -- from the target, not an orbit around it.
-        local function random_bait_position()
-            local high = clamp(bait_distance, 25000, 350000)
-            local distance = 25000 + (high - 25000) * math_random()
-            local angle = math_random() * math["pi"] * 2
-
-            return cframe_new(vector3_new(math["cos"](angle) * distance, math_random(-200, 200), math["sin"](angle) * distance))
-        end
-
-        local sin, cos, tau = math["sin"], math["cos"], math["pi"] * 2
-        local last_bait_random = clock()
-        local bait_random_offset = nil
-
-        -- Vertical spiral, the same shape follow target runs: the loop is
-        -- vertical, its plane turns a fifteenth of a circle per loop, and the
-        -- ring widens to the full distance and back over eight loops.
-        local spiral_bait_offset = LPH_JIT_MAX(function(t, laps, distance)
-            local turns = t * laps
-            local angle = tau * (turns % 1)
-            local climb = (turns / 8) % 2
-
-            if climb > 1 then
-                climb = 2 - climb
-            end
-
-            local radius = distance * (0.3 + 0.7 * climb)
-            local side = sin(angle) * radius
-            local yaw = tau * ((turns / 15) % 1)
-
-            return vector3_new(cos(yaw) * side, cos(angle) * radius, sin(yaw) * side)
-        end)
-
-        -- The waiting-target chase: the flash point orbits the target at the
-        -- bait distance, running the shape follow target is set to. The anchor
-        -- carries the follow prediction, so the chase follows a moving target.
-        -- This is only the forcefield wait — the normal flash stays a far
-        -- point away from the target, not an orbit around it. "random spam"
-        -- keeps the point half of that style: its void half is a desync, not a
-        -- place a shot can leave from.
-        local function bait_chase_cframe()
-            local anchor = ragebot_target and get_follow_target_anchor(ragebot_target)
-
-            if not anchor then
-                return bait_position or cframe_new(random_bait_position())
-            end
-
-            local speed = flags["follow_target_speed"] or 75
-            local height = flags["follow_target_height"] or 0
-            local distance = clamp(bait_distance, 25000, 350000)
-
-            if follow_target_style_name == "spiral" then
-                -- speed 1..100% maps to 0.05..5 loops per second, as follow.
-                return cframe_new(anchor + spiral_bait_offset(clock(), speed * 0.05, distance), anchor)
-            elseif follow_target_style_name == "random" then
-                return cframe_new(anchor + vector3_new(math_random(-distance, distance), math_random(-distance, distance), math_random(-distance, distance)))
-            elseif follow_target_style_name == "random spam" then
-                local tick = clock()
-
-                if not bait_random_offset or tick - last_bait_random > 0.11 then
-                    last_bait_random = tick
-                    bait_random_offset = vector3_new(math_random(-distance, distance), math_random(-distance, distance), math_random(-distance, distance))
-                end
-
-                return cframe_new(anchor + bait_random_offset)
-            end
-
-            return cframe_angles(0, rad(360 * ((clock() * speed) % 1)), 0) * cframe_new(0, 0, distance) + (anchor + vector3_new(0, height, 0))
-        end
-
-        -- One flash: the body is put on the given point for a render step, then
-        -- back on the frame base. The point is kept for the shot: the packet
-        -- names its own origin, so a shot pulled while baited leaves from
-        -- there instead of the body.
-        local function flash_bait(hrp, cframe)
-            bait_shot_position = cframe["p"]
-
-            local old_velocity = hrp["Velocity"]
-            local old_linear_velocity = hrp["AssemblyLinearVelocity"]
-            local old_angular_velocity = hrp["AssemblyAngularVelocity"]
-            hrp["CFrame"] = cframe
-            render_stepped_wait(render_stepped)
-            hrp["CFrame"] = local_client_position
-            hrp["Velocity"] = old_velocity
-            hrp["AssemblyLinearVelocity"] = old_linear_velocity
-            hrp["AssemblyAngularVelocity"] = old_angular_velocity
-        end
-
+        -- The cycle is fixed: baiting -> baited -> baited(following) -> following.
+        -- baiting          the body is held out in the void for `bait time`, no
+        --                  shot is pulled, and the panel counts the hold down.
+        -- baited           the body is flashed onto the rolled point for one
+        --                  window and every shot in it leaves from that point.
+        -- baited(following) the flash is still the shot origin, but follow
+        --                  takes the body back while the window closes. Only
+        --                  runs when follow can actually move: target live,
+        --                  gun held, not reloading.
+        -- following         the body is handed back to follow target for
+        --                  `cooldown`; with follow off it simply stands where
+        --                  the cycle left it.
         local do_bait = LPH_JIT_MAX(function(dt, hrp)
-            -- A forced void owns the body: reloading, tabbed out or hurt are
-            -- exactly the frames the body has to be gone, so the bait cycle
-            -- stands down instead of flashing over the void. The state is
-            -- cleared too, so the panel shows the void, not a stale bait.
-            if void_hide_forcing then
-                bait_flashing = false
-                bait_waiting = false
-                bait_state_text = nil
-                bait_shot_position = nil
-                return
-            end
+            -- Rewritten every frame the cycle runs, cleared otherwise, so the
+            -- shot origin and the panel never read a stale flash.
+            juju_runtime_state.bait_flashing = false
+            juju_runtime_state.bait_waiting = false
+            juju_runtime_state.bait_following = false
+            juju_runtime_state.bait_state_text = nil
+            juju_runtime_state.bait_shot_position = nil
 
-            -- Bait only runs against a set ragebot target: the flash is there
-            -- to pull that target's aim off the body, and with no target set
-            -- there is nothing to pull. The shop walk and an aim step own the
-            -- body for longer than a flash, so those still pause it. Follow
-            -- target stands off for both halves of the cycle: bait_flashing
-            -- while the flash holds the body, bait_waiting while the void hold
-            -- does, so the two never write CFrame in the same frame.
-            if not hrp or purchasing or ragebot_force_position or ragebot_target == nil then
-                bait_flashing = false
-                bait_waiting = false
-                bait_state_text = nil
-                bait_shot_position = nil
-                return
-            end
-
-            -- A target inside spawn protection cannot be shot yet. With follow
-            -- target on, the bait holds the wait: the body chases the
-            -- protected target from the bait point, so the shot is ready the
-            -- moment the forcefield drops. Follow target's waiting branch
-            -- stands off because bait_flashing is set. With follow off the
-            -- void hold stays.
-            if ragebot_target[7] or spawn_guard["check"](ragebot_target) then
-                bait_flashing = false
-                bait_waiting = false
-                bait_state_text = nil
-
-                if flags["follow_target"] then
-                    bait_flashing = true
-                    bait_state_text = "baited"
-                    flash_bait(hrp, bait_chase_cframe())
-                else
-                    bait_shot_position = nil
-                    local old_velocity = hrp["Velocity"]
-                    in_void = true
-                    hrp["Velocity"] = vector3_zero
-                    hrp["CFrame"] = cframe_new(vector3_new(math_random() * 18000000000 - 9000000000, math_random(-400, 2147483647), math_random() * 18000000000 - 9000000000))
-                    render_stepped_wait(render_stepped)
-                    hrp["CFrame"] = local_client_position
-                    hrp["Velocity"] = old_velocity
-                end
-
+            -- Bait is a ragebot tool: it flashes while a target is selected.
+            -- It stands down whenever the ragebot is waiting on something
+            -- else - a spawn forcefield, a reload, a stomp, a purchase. Void
+            -- hide asks this same predicate and stands off while bait is
+            -- armed; follow target only stands off while bait owns the body,
+            -- so it drives the body through the following phase.
+            if not bait_owns_body(hrp) then
                 return
             end
 
             local tick = clock()
-            local difference = tick - last_bait
-            -- Flash first, then wait: the cooldown is the gap after a flash,
-            -- not the whole cycle. At a low cooldown the old read let the
-            -- flash window swallow the cycle, so the state stuck on "baited"
-            -- and never showed the wait.
-            local cycle = bait_time + bait_cooldown
 
-            if difference > cycle then
+            -- The flash is the shot window, so it is never shorter than a
+            -- readable tenth: "bait time" below 0.1s would flash and clear
+            -- inside the frame the panel draws, and the trigger would have
+            -- nothing to fire into.
+            local baited_time = bait_time < 0.1 and 0.1 or bait_time
+            -- The overlap state is only real when follow can move the body on
+            -- this frame. Without the toggle, a live target, a held gun and a
+            -- finished reload there is nothing to follow, so the window is
+            -- skipped instead of naming a phase that is not happening.
+            local follow_tail = (juju_runtime_state.follow_target_active and ragebot_target and not ragebot_target[7] and not ragebot_target[18] and local_gun and not local_reloading) and 0.1 or 0
+            local following_end = bait_time + baited_time + follow_tail + bait_cooldown
+            local difference = tick - last_bait
+
+            -- A new cycle rolls the point up front. The body spends the hold
+            -- away from it, then appears on it for the flash.
+            if not bait_position or difference >= following_end then
                 last_bait = tick
-                bait_position = random_bait_position()
                 difference = 0
+                bait_position = cframe_new(vector3_new(math_random(-bait_distance, bait_distance), math_random(-200, 200), math_random(-bait_distance, bait_distance)))
             end
 
-            if difference < bait_time and bait_position then
-                bait_flashing = true
-                bait_waiting = false
-                bait_state_text = "baited"
-                flash_bait(hrp, bait_position)
-            else
-                bait_flashing = false
-                bait_shot_position = nil
-                bait_waiting = true
+            -- baiting: body gone for `bait time`. This is the half that sets
+            -- the bait up; nothing is fired from the void.
+            if difference < bait_time then
+                juju_runtime_state.bait_waiting = true
+                juju_runtime_state.bait_state_text = "baiting(" .. string["format"]("%.1fs", bait_time - difference) .. ")"
 
-                local remaining = math["max"](cycle - difference, 0)
-                local tenths = math["floor"](remaining * 10 + 0.5)
-                bait_state_text = "baiting(" .. math["floor"](tenths / 10) .. "." .. (tenths % 10) .. "s)"
-
-                -- "baiting" is a void hold: the body is gone for the cooldown,
-                -- not following the target. Follow target stands off on
-                -- bait_waiting, so nothing writes over this before the flash.
+                local old_cframe = hrp["CFrame"]
                 local old_velocity = hrp["Velocity"]
-                in_void = true
                 hrp["Velocity"] = vector3_zero
                 hrp["CFrame"] = cframe_new(vector3_new(math_random() * 18000000000 - 9000000000, math_random(-400, 2147483647), math_random() * 18000000000 - 9000000000))
                 render_stepped_wait(render_stepped)
-                hrp["CFrame"] = local_client_position
+                hrp["CFrame"] = old_cframe
                 hrp["Velocity"] = old_velocity
+                return
             end
+
+            -- baited: body on the point, flash out. This is the window the
+            -- trigger fires from the bait origin. The flash survives the
+            -- render step, so the frame the packet leaves sees the body on
+            -- the point the packet names.
+            if difference < bait_time + baited_time then
+                juju_runtime_state.bait_flashing = true
+                juju_runtime_state.bait_state_text = "baited"
+                juju_runtime_state.bait_shot_position = bait_position["p"]
+
+                local old_cframe = hrp["CFrame"]
+                local old_velocity = hrp["Velocity"]
+                hrp["CFrame"] = bait_position
+                render_stepped_wait(render_stepped)
+                hrp["CFrame"] = old_cframe
+                hrp["Velocity"] = old_velocity
+                return
+            end
+
+            -- baited(following): the bait origin stays published for the
+            -- shots still leaving, but the body is not written here. Follow
+            -- runs through the flash (it reads bait_following) and the panel
+            -- names the overlap instead of showing a plain follow.
+            if difference < bait_time + baited_time + follow_tail then
+                juju_runtime_state.bait_flashing = true
+                juju_runtime_state.bait_following = true
+                juju_runtime_state.bait_state_text = "baited(following)"
+                juju_runtime_state.bait_shot_position = bait_position["p"]
+                return
+            end
+
+            -- following: nothing is written here. The flags are already clear,
+            -- so follow target owns the body until the next cycle rolls.
         end)
 
         create_connection(menu_references["bait"]["on_toggle_change"], function(value)
-            for i = 1, #anti_aim do
-                if anti_aim[i] == do_bait then
-                    remove(anti_aim, i)
+            for i = 1, #anti_aim_priority do
+                if anti_aim_priority[i] == do_bait then
+                    remove(anti_aim_priority, i)
                     break
                 end
             end
@@ -27723,12 +27756,14 @@ local backtrack_data = {}
             if value then
                 last_bait = clock()
                 bait_position = nil
-                anti_aim[#anti_aim+1] = do_bait
+                anti_aim_priority[#anti_aim_priority+1] = do_bait
             else
-                bait_flashing = false
-                bait_waiting = false
-                bait_state_text = nil
-                bait_shot_position = nil
+                juju_runtime_state.bait_flashing = false
+                juju_runtime_state.bait_waiting = false
+                juju_runtime_state.bait_following = false
+                juju_runtime_state.bait_state_text = nil
+                juju_runtime_state.bait_shot_position = nil
+                in_void = false
             end
         end)
     end
@@ -27860,8 +27895,19 @@ local backtrack_data = {}
         local function random_void_distance()
             local low = math["min"](void_hide_distance_min or 0, void_hide_distance_max or 9000000000)
             local high = math["max"](void_hide_distance_min or 0, void_hide_distance_max or 9000000000)
-            low = clamp(low, 0, 9000000000)
-            high = clamp(high, 0, 9000000000)
+
+            -- The 64-bit signed maximum is the far end a void can name. Roblox
+            -- stores CFrame coordinates as 32-bit floats, so the exact stud
+            -- count is rounded at that magnitude; the position is still
+            -- finite, which is all a void needs. The slider itself stays at 9e9
+            -- so the near end keeps its resolution - a value at that top means
+            -- "the 64-bit ceiling", not nine billion studs.
+            if high >= 9000000000 then
+                high = 9223372036854775807
+            end
+
+            low = clamp(low, 0, 9223372036854775807)
+            high = clamp(high, 0, 9223372036854775807)
 
             local distance
 
@@ -27918,6 +27964,16 @@ local backtrack_data = {}
         local do_void_hide = LPH_JIT_MAX(function(dt, hrp)
             local humanoid = local_parts["Humanoid"]
 
+            -- Bait writes the same body and adds up to two more writes a
+            -- frame. While bait is armed and able to run it owns the body, so
+            -- void hide stands off instead of racing its restores. A forced
+            -- condition still wins where it matters: bait pauses on reload,
+            -- stomp, purchase and spawn protection, and this question returns
+            -- false on those same frames.
+            if bait_owns_body(hrp) then
+                return
+            end
+
             -- "force when" overrides "disable when": a reload, a tabbed-out
             -- window or a health drop is exactly when the character is easiest to
             -- hit, so void hide keeps running through those instead of standing
@@ -27949,24 +28005,23 @@ local backtrack_data = {}
             if purchasing or (forced and flags["void_hide_exploit"] and flags["void_hide_stop_if_forced"]) or (disabled and not forced) then
                 -- This frame is not in the void, and a stale "in the void" is
                 -- read by the panel and by the stomp.
-                void_hide_forcing = false
+                juju_runtime_state.void_hide_forcing = false
                 in_void = false
                 return
             end
 
-            -- The force owns the body this frame: the bait cycle reads this
-            -- and stands down, so a reload is spent in the void instead of a
-            -- flash over it.
-            void_hide_forcing = forced
+            -- The force owns the body this frame, so the panel reads it as a
+            -- forced void instead of a normal cycle.
+            juju_runtime_state.void_hide_forcing = forced
 
-            if hrp and not ragebot_force_position then
+            if hrp and not juju_runtime_state.ragebot_force_position then
                 local old_cframe = hrp["CFrame"]
                 local old_velocity = hrp["Velocity"]
                 local old_linear_velocity = hrp["AssemblyLinearVelocity"]
                 local old_angular_velocity = hrp["AssemblyAngularVelocity"]
                 in_void = true
                 local tick = clock()
-                local do_void_hide = not ragebot_force_position or math_random(1,10) == 1
+                local do_void_hide = not juju_runtime_state.ragebot_force_position or math_random(1,10) == 1
                 if flags["void_hide_exploit"] then
                     if tick - last > void_hide_void_time then
                         last = tick
@@ -28023,7 +28078,7 @@ local backtrack_data = {}
             end
 
             in_void = false
-            void_hide_forcing = false
+            juju_runtime_state.void_hide_forcing = false
 
             if value then
                 anti_aim[#anti_aim+1] = do_void_hide
@@ -30576,6 +30631,15 @@ do
             local_client_position = hrp["CFrame"]
         end
 
+        -- State publishers run before the writers that read them: bait's flash
+        -- flag has to describe this frame before follow target asks for it.
+        for i = 1, #anti_aim_priority do
+            local func = anti_aim_priority[i]
+            if func then
+                spawn(func, dt, hrp)
+            end
+        end
+
         for i = 1, #anti_aim do
             local func = anti_aim[i]
             if func then
@@ -31222,7 +31286,7 @@ do
 
             anti_aim[#anti_aim+1] = new_function
 
-            run_service["Heartbeat"]:Wait()
+            RunService["Heartbeat"]:Wait()
 
             for i = 1, #anti_aim do
                 if anti_aim[i] == new_function then
@@ -31277,7 +31341,7 @@ do
             local type = typeof(position)
 
             if type == "Vector3" then
-                custom_ragebot_aim_position = position
+                juju_runtime_state.custom_ragebot_aim_position = position
             end
         end),
         set_aim_assist_position = set_aim_assist_position,
@@ -31972,7 +32036,7 @@ local function auto_walk_step()
     -- written over the top is fought every physics step. That fight is what
     -- reads as being stuck. The nudge stays out of those states and runs only
     -- on a character standing free.
-    if local_knocked or local_parts["GRABBING_CONSTRAINT"] or vehicle or humanoid["SeatPart"] then
+    if juju_runtime_state.local_knocked or local_parts["GRABBING_CONSTRAINT"] or vehicle or humanoid["SeatPart"] then
         return
     end
 
