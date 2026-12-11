@@ -26506,54 +26506,30 @@ local backtrack_data = {}
 
         local start_fake_position_loop
 
-        -- transport loop from fakepos.lua: hold PhysicsRepRootPart, release for
-        -- 0.1s, then hold again. The original counted 20 renders at a 1/240 wait.
-        -- At 60 FPS that is 1/3 s, but a high-FPS client burned through those
-        -- renders in ~0.08 s, so the server saw live positions more than half of
-        -- the time and corrected the freeze. The hold keeps the 60 FPS duration
-        -- at every frame rate, and the release still covers at least one rendered
-        -- frame on a very low-FPS client so one frame of real position gets out.
-        local function get_fake_position_fps()
-            local value = tonumber(local_fps) or 60
-
-            if value ~= value or value <= 0 then
-                return 60
-            end
-
-            return math["min"](value, 1000)
-        end
-
+        -- Transport loop from jujum0n: hold PhysicsRepRootPart for 20 ticks,
+        -- release it for 0.1s so a live position reaches the server, then hold
+        -- again. This is the exact hold/release path the source feature uses.
         start_fake_position_loop = function(part, character)
             fake_position_thread = task.spawn(function()
                 local tracked = character
-
-                local fps = get_fake_position_fps()
-                local hold_time = 20/60
-                local release_time = math["max"](0.1, 1/fps)
-                local holding = false
-                local phase_end = clock() + release_time
+                local hold_ticks = 0
 
                 local function running()
                     return (fake_position_active or genv._juju_invisible_fp) and tracked ~= nil and genv["_JUJU"] ~= nil
                 end
 
                 while running() and part and part["Parent"] and local_player.Character == tracked do
-                    local now = clock()
-
-                    if now >= phase_end then
-                        holding = not holding
-                        fps = get_fake_position_fps()
-                        release_time = math["max"](0.1, 1/fps)
-                        phase_end = now + (holding and hold_time or release_time)
-                    end
-
-                    if holding then
+                    if hold_ticks > 0 then
+                        hold_ticks -= 1
                         set_physics_rep_root_part(part, part)
                     else
                         set_physics_rep_root_part(part, nil)
+                        task.wait(0.3)
+                        set_physics_rep_root_part(part, part)
+                        hold_ticks = 20
                     end
 
-                    task.wait(1/240)
+                    task.wait(1/120)
                 end
 
                 if genv["_JUJU"] == nil then
