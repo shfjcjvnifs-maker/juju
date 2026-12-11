@@ -22844,6 +22844,14 @@ local backtrack_data = {}
         menu_references["sender_rate_value_rate"] = menu_references["sender_rate_value_settings"]:create_element({["name"] = "rate"}, {["slider"] = {["flag"] = "sender_rate_value_rate", ["min"] = 0, ["max"] = 500, ["default"] = 15, ["suffix"] = ""}})
         menu_references["sender_rate_value_rate"]:set_visible(false)
         menu_references["network_desync"] = menu_references["anti_section"]:create_element({["name"] = "network desync"}, {["toggle"] = {["flag"] = "network_desync"}})
+        menu_references["fake_position"] = menu_references["anti_section"]:create_element({["name"] = "fake position"}, {["toggle"] = {["flag"] = "fake_position"}})
+        menu_references["fake_position_settings"] = menu_references["fake_position"]:create_settings()
+        menu_references["fake_position_indicator"] = menu_references["fake_position_settings"]:create_element({["name"] = "position indicator"}, {["toggle"] = {["flag"] = "fake_position_indicator"}})
+        menu_references["smooth_fake_position_indicator"] = menu_references["fake_position_settings"]:create_element({["name"] = "smooth"}, {["toggle"] = {["flag"] = "smooth_fake_position_indicator"}})
+        menu_references["fake_position_indicator_icon_color"] = menu_references["fake_position_settings"]:create_element({["name"] = "icon color"}, {["colorpicker"] = {["color_flag"] = "fake_position_indicator_icon_color", ["default_color"] = color3_fromrgb(181, 255, 246), ["default_transparency"] = 1, ["transparency_flag"] = "fake_position_indicator_icon_transparency"}})
+        menu_references["fake_position_indicator_glow_color"] = menu_references["fake_position_settings"]:create_element({["name"] = "glow color"}, {["colorpicker"] = {["color_flag"] = "fake_position_indicator_glow_color", ["default_color"] = color3_fromrgb(0, 0, 0), ["default_transparency"] = 1, ["transparency_flag"] = "fake_position_indicator_glow_transparency"}})
+        menu_references["fake_position_indicator_background_color"] = menu_references["fake_position_settings"]:create_element({["name"] = "background color"}, {["colorpicker"] = {["color_flag"] = "fake_position_indicator_background_color", ["default_color"] = color3_fromrgb(0, 0, 0), ["default_transparency"] = 1, ["transparency_flag"] = "fake_position_indicator_background_transparency"}})
+        menu_references["fake_position_notifications"] = menu_references["fake_position_settings"]:create_element({["name"] = "notifications"}, {["toggle"] = {["flag"] = "fake_position_notifications"}})
         menu_references["velocity_desync"] = menu_references["anti_section"]:create_element({["name"] = "velocity desync"}, {["toggle"] = {["flag"] = "velocity_desync"}})
         menu_references["velocity_desync_settings"] = menu_references["velocity_desync"]:create_settings()
         menu_references["velocity_desync_rotate"] = menu_references["velocity_desync_settings"]:create_element({["name"] = "rotate"}, {["toggle"] = {["flag"] = "velocity_desync_rotate"}})
@@ -25726,6 +25734,16 @@ local backtrack_data = {}
         local speed = 75
         local height = vector3_zero
 
+        -- While fake position is active the follow loop runs these reference
+        -- settings instead of the menu values. The menu is never written, so it
+        -- keeps showing the user's own follow target settings, and fake position
+        -- turning off drops straight back to them.
+        local fake_position_follow_style = "strafe"
+        local fake_position_follow_distance = 48
+        local fake_position_follow_speed = 1
+        local fake_position_follow_height = vector3_zero
+        local genv = getgenv()
+
         local function do_void_while_waiting(hrp)
             local old_cframe = hrp["CFrame"]
             local old_velocity = hrp["Velocity"]
@@ -25759,6 +25777,22 @@ local backtrack_data = {}
         end)
 
         local follow_target = LPH_JIT_MAX(function(dt, hrp, bypass)
+            -- Forced internally only; the menu flags are left untouched.
+            local forced = genv._juju_fake_position_active == true
+            local style = forced and fake_position_follow_style or follow_target_style
+            local stop_if_reloading = follow_target_stop_if_reloading
+            local stop_if_target_knocked = follow_target_stop_if_target_knocked
+            local stop_if_no_gun_equipped = follow_target_stop_if_no_gun_equipped
+            local follow_distance = forced and fake_position_follow_distance or distance
+            local follow_speed = forced and fake_position_follow_speed or speed
+            local follow_height = forced and fake_position_follow_height or height
+
+            if forced then
+                stop_if_reloading = false
+                stop_if_target_knocked = false
+                stop_if_no_gun_equipped = true
+            end
+
             local waiting_for_forcefield = ragebot_target and (ragebot_target[7] or spawn_guard["check"](ragebot_target))
 
             if waiting_for_forcefield and hrp and not bypass and not in_void and not stomping and not purchasing and (not juju_runtime_state.bait_flashing or juju_runtime_state.bait_following) and not juju_runtime_state.bait_waiting then
@@ -25774,13 +25808,13 @@ local backtrack_data = {}
             local follow_position = ragebot_target and get_follow_target_anchor(ragebot_target) or ragebot_aim_position
 
             if ragebot_target and ragebot_target[3] and ragebot_target[3]["Parent"] and hrp and ((not in_void and not stomping and not purchasing and (not juju_runtime_state.bait_flashing or juju_runtime_state.bait_following) and not juju_runtime_state.bait_waiting) or bypass) and follow_position and not ragebot_target[7] then
-                if follow_target_stop_if_reloading and local_reloading then -- theres a reason for not using else ifs i think? i forget but im not risking it
+                if stop_if_reloading and local_reloading then -- theres a reason for not using else ifs i think? i forget but im not risking it
                     local_following = false
                     return
-                elseif follow_target_stop_if_target_knocked and ragebot_target[18] then
+                elseif stop_if_target_knocked and ragebot_target[18] then
                     local_following = false
                     return
-                elseif follow_target_stop_if_no_gun_equipped and not local_gun then
+                elseif stop_if_no_gun_equipped and not local_gun then
                     local_following = false
                     return
                 end
@@ -25788,15 +25822,15 @@ local backtrack_data = {}
                 local old_cframe = hrp["CFrame"]
                 local new_cframe = old_cframe
 
-                if follow_target_style == "random" then
-                    new_cframe = cframe_new(follow_position + vector3_new(math_random(-distance, distance), math_random(-distance, distance), math_random(-distance, distance)))
+                if style == "random" then
+                    new_cframe = cframe_new(follow_position + vector3_new(math_random(-follow_distance, follow_distance), math_random(-follow_distance, follow_distance), math_random(-follow_distance, follow_distance)))
                     new_cframe*=cframe_angles(rad(math_random(1,359)), rad(math_random(1,359)), rad(math_random(1,359)))
-                elseif follow_target_style == "random spam" then
+                elseif style == "random spam" then
                     local tick = clock()
                     local difference = tick - follow_target_avoid_last_tick
                     local old_difference = difference < 0.06
                     if difference > 0.11 or old_difference then
-                        new_cframe = cframe_new(follow_position + vector3_new(math_random(-distance, distance), math_random(-distance, distance), math_random(-distance, distance)))
+                        new_cframe = cframe_new(follow_position + vector3_new(math_random(-follow_distance, follow_distance), math_random(-follow_distance, follow_distance), math_random(-follow_distance, follow_distance)))
                         if not old_difference then
                             follow_target_avoid_last_tick = tick
                         end
@@ -25804,13 +25838,13 @@ local backtrack_data = {}
                         new_cframe = cframe_new(math_random() * 18000000000 - 9000000000, math_random(-400, 2147483647), math_random() * 18000000000 - 9000000000)
                     end
                     new_cframe*=cframe_angles(rad(math_random(1,359)), rad(math_random(1,359)), rad(math_random(1,359)))
-                elseif follow_target_style == "spiral" then
+                elseif style == "spiral" then
                     -- speed 1..100% maps to 0.05..5 loops per second. The loop
                     -- is vertical, so height has no meaning here and is hidden.
-                    local offset = spiral_follow_offset(clock(), speed * 0.05, distance)
+                    local offset = spiral_follow_offset(clock(), follow_speed * 0.05, follow_distance)
                     new_cframe = cframe_new(follow_position + offset, follow_position)
                 else
-                    new_cframe = cframe_angles(0,rad(360 * ((clock() * speed) % 1)),0) * cframe_new(0,0,distance) + (follow_position + height)
+                    new_cframe = cframe_angles(0,rad(360 * ((clock() * follow_speed) % 1)),0) * cframe_new(0,0,follow_distance) + (follow_position + follow_height)
                 end
 
                 local_following = true
@@ -26418,6 +26452,561 @@ local backtrack_data = {}
 
             if value then
                 anti_aim[#anti_aim+1] = do_network_desync
+            end
+        end)
+    end
+
+    -- >> ( fake position )
+
+    do
+        local genv = getgenv()
+        local sethiddenproperty = sethiddenproperty
+        local original_sender_rate = tostring(getfflag("S2PhysicsSenderRate"))
+
+        local fake_position_active = false
+        local fake_position_wanted = false
+        local fake_position_thread = nil
+        local fake_position_anchor = nil
+        local fake_position_indicator_last_pos = nil
+        local hide_fake_position_indicator = nil
+
+        local fake_position_indicator_enabled = flags["fake_position_indicator"] or false
+        local fake_position_smooth = flags["smooth_fake_position_indicator"] or false
+        local fake_position_notifications = flags["fake_position_notifications"] or false
+
+        local function fake_position_notify(text)
+            if fake_position_notifications and genv["_JUJU"] then
+                new_notification(text, 2)
+            end
+        end
+
+        local function fake_position_root()
+            local character = local_player.Character
+            return character and character:FindFirstChild("HumanoidRootPart") or nil
+        end
+
+        local function set_physics_rep_root_part(part, value)
+            if part and sethiddenproperty then
+                pcall(sethiddenproperty, part, "PhysicsRepRootPart", value)
+            end
+        end
+
+        local function set_fake_position_rate(value)
+            if setfflag then
+                pcall(setfflag, "S2PhysicsSenderRate", tostring(value))
+            end
+        end
+
+        local function stop_fake_position_thread()
+            if fake_position_thread then
+                pcall(task.cancel, fake_position_thread)
+                fake_position_thread = nil
+            end
+        end
+
+        local start_fake_position_loop
+
+        -- transport loop from fakepos.lua: hold PhysicsRepRootPart, release for
+        -- 0.1s, then hold again. The original counted 20 renders at a 1/240 wait.
+        -- At 60 FPS that is 1/3 s, but a high-FPS client burned through those
+        -- renders in ~0.08 s, so the server saw live positions more than half of
+        -- the time and corrected the freeze. The hold keeps the 60 FPS duration
+        -- at every frame rate, and the release still covers at least one rendered
+        -- frame on a very low-FPS client so one frame of real position gets out.
+        local function get_fake_position_fps()
+            local value = tonumber(local_fps) or 60
+
+            if value ~= value or value <= 0 then
+                return 60
+            end
+
+            return math["min"](value, 1000)
+        end
+
+        start_fake_position_loop = function(part, character)
+            fake_position_thread = task.spawn(function()
+                local tracked = character
+
+                local fps = get_fake_position_fps()
+                local hold_time = 20/60
+                local release_time = math["max"](0.1, 1/fps)
+                local holding = false
+                local phase_end = clock() + release_time
+
+                local function running()
+                    return (fake_position_active or genv._juju_invisible_fp) and tracked ~= nil and genv["_JUJU"] ~= nil
+                end
+
+                while running() and part and part["Parent"] and local_player.Character == tracked do
+                    local now = clock()
+
+                    if now >= phase_end then
+                        holding = not holding
+                        fps = get_fake_position_fps()
+                        release_time = math["max"](0.1, 1/fps)
+                        phase_end = now + (holding and hold_time or release_time)
+                    end
+
+                    if holding then
+                        set_physics_rep_root_part(part, part)
+                    else
+                        set_physics_rep_root_part(part, nil)
+                    end
+
+                    task.wait(1/240)
+                end
+
+                if genv["_JUJU"] == nil then
+                    -- unloaded mid-freeze: put replication and the flag back first
+                    set_physics_rep_root_part(part, part)
+                    set_fake_position_rate(original_sender_rate or "30")
+                    genv._juju_fake_position_active = nil
+                    genv._juju_invisible_fp = nil
+                    fake_position_anchor = nil
+
+                    if hide_fake_position_indicator then
+                        hide_fake_position_indicator()
+                    end
+                end
+            end)
+        end
+
+        local function start_fake_position()
+            if not fake_position_wanted then
+                return
+            end
+
+            if not sethiddenproperty then
+                fake_position_notify("sethiddenproperty missing")
+                return
+            end
+
+            local character = local_player.Character
+            local root = fake_position_root()
+
+            if not character or not root then
+                fake_position_notify("no character")
+                return
+            end
+
+            stop_fake_position_thread()
+
+            fake_position_active = true
+            fake_position_anchor = root["CFrame"]
+            fake_position_indicator_last_pos = nil
+
+            genv._juju_fake_position_active = true
+            genv._juju_invisible_fp = nil
+            set_fake_position_rate("1000")
+            start_fake_position_loop(root, character)
+
+            fake_position_notify("fake position enabled")
+        end
+
+        local function stop_fake_position()
+            local was_active = fake_position_active
+            fake_position_active = false
+            fake_position_wanted = false
+            fake_position_anchor = nil
+            fake_position_indicator_last_pos = nil
+
+            if hide_fake_position_indicator then
+                hide_fake_position_indicator()
+            end
+
+            stop_fake_position_thread()
+
+            local root = fake_position_root()
+            set_physics_rep_root_part(root, root)
+            set_fake_position_rate(original_sender_rate or "30")
+
+            genv._juju_fake_position_active = nil
+            genv._juju_invisible_fp = nil
+
+            if was_active then
+                fake_position_notify("fake position disabled")
+            end
+        end
+
+        local function toggle_fake_position(value)
+            if value == nil then
+                value = not fake_position_wanted
+            end
+
+            if value then
+                if fake_position_wanted then
+                    return
+                end
+
+                fake_position_wanted = true
+                start_fake_position()
+            else
+                stop_fake_position()
+            end
+        end
+
+        create_connection(menu_references["fake_position"]["on_toggle_change"], function(value)
+            if value then
+                if flags["network_desync"] then
+                    menu_references["network_desync"]:set_toggle(false)
+                end
+
+                if flags["sender_rate_value"] then
+                    menu_references["sender_rate_value"]:set_toggle(false)
+                end
+
+                menu_references["network_desync"]:set_visible(false)
+                menu_references["sender_rate_value"]:set_visible(false)
+            else
+                menu_references["network_desync"]:set_visible(true)
+                menu_references["sender_rate_value"]:set_visible(true)
+            end
+
+            toggle_fake_position(value)
+        end)
+
+        create_connection(menu_references["fake_position_notifications"]["on_toggle_change"], function(value)
+            fake_position_notifications = value
+        end)
+
+        create_connection(signals["on_local_character_added"], function()
+            if not fake_position_wanted then
+                return
+            end
+
+            task.wait(0.5)
+
+            if not fake_position_wanted then
+                return
+            end
+
+            local character = local_player.Character
+            local root = fake_position_root()
+
+            if not character or not root then
+                return
+            end
+
+            if fake_position_active then
+                stop_fake_position_thread()
+                fake_position_anchor = root["CFrame"]
+                fake_position_indicator_last_pos = nil
+                genv._juju_fake_position_active = true
+                set_fake_position_rate("1000")
+                start_fake_position_loop(root, character)
+                fake_position_notify("fake position restarted")
+            else
+                start_fake_position()
+            end
+        end)
+
+        genv._juju_invisible_fp_start = function(target)
+            if not target or fake_position_wanted or not sethiddenproperty then
+                return false
+            end
+
+            local part
+            local cframe
+
+            if typeof(target) == "Instance" then
+                part = target
+                cframe = target["CFrame"]
+            elseif typeof(target) == "CFrame" then
+                part = fake_position_root()
+                cframe = target
+            else
+                return false
+            end
+
+            if not part or not cframe then
+                return false
+            end
+
+            stop_fake_position_thread()
+            genv._juju_invisible_fp = true
+            genv._juju_fake_position_active = true
+            set_fake_position_rate("1000")
+            fake_position_anchor = cframe
+            fake_position_indicator_last_pos = nil
+            start_fake_position_loop(part, local_player.Character)
+            return true
+        end
+
+        genv._juju_invisible_fp_stop = function(part)
+            if not genv._juju_invisible_fp then
+                return
+            end
+
+            genv._juju_invisible_fp = nil
+            stop_fake_position_thread()
+
+            if fake_position_wanted then
+                return
+            end
+
+            genv._juju_fake_position_active = nil
+            fake_position_anchor = nil
+
+            if hide_fake_position_indicator then
+                hide_fake_position_indicator()
+            end
+
+            set_fake_position_rate(original_sender_rate or "30")
+
+            if part then
+                set_physics_rep_root_part(part, part)
+            end
+        end
+
+        -- >> ( fake position indicator )
+
+        local fake_position_indicator_data = base64_decode("iVBORw0KGgoAAAANSUhEUgAAACAAAAAgCAMAAABEpIrGAAAAAXNSR0IArs4c6QAAAARnQU1BAACxjwv8YQUAAAAVUExURf///1FRUXh4eHl5eXp6elJSUgAAAFkqzC8AAAAHdFJOU////////wAaSwNGAAAACXBIWXMAAA7EAAAOxAGVKw4bAAAAGHRFWHRTb2Z0d2FyZQBQYWludC5ORVQgNS4xLjQS36aDAAAAtmVYSWZJSSoACAAAAAUAGgEFAAEAAABKAAAAGwEFAAEAAABSAAAAKAEDAAEAAAACAAAAMQECABAAAABaAAAAaYcEAAEAAABqAAAAAAAAAAx3AQDoAwAADHcBAOgDAABQYWludC5ORVQgNS4xLjQAAwAAkAcABAAAADAyMzABoAMAAQAAAAEAAAAFoAQAAQAAAJQAAAAAAAAAAgABAAIABAAAAFI5OAACAAcABAAAADAxMDAAAAAA0NlgAbHwM8wAAACjSURBVDhP1ZFLDsQwCENJ87n/kQvBGDKqNMuqb5EaYyWIyvrD5wJCYBip0QMwMwC/EA18QLt6h4yOn07ruxood2Enapkui+MBFNJCHQmhll7toAR4gZKJmEe5SmAUTfKFU1M+B2YZMh+eVDpYmSck9mHoVT9rUbJvmzW37nZ0Mx1NIkBrV5DejwDdxPsM8BmAH1sCR4TtI7AndFAbR+CJ9wNr3d6DDmOS3Q1aAAAAAElFTkSuQmCC")
+        -- Configs saved by the first port kept da hood's near-opaque defaults,
+        -- which render as a solid black badge. Migrate those exact values on
+        -- load and after every config load so an autoloaded config gets the
+        -- fakepos look without a manual reset.
+        local function migrate_fake_position_indicator_transparency()
+            local legacy = {
+                {["element"] = menu_references["fake_position_indicator_icon_color"], ["flag"] = "fake_position_indicator_icon_transparency", ["old"] = 1, ["new"] = 1},
+                {["element"] = menu_references["fake_position_indicator_glow_color"], ["flag"] = "fake_position_indicator_glow_transparency", ["old"] = 1, ["new"] = 1},
+                {["element"] = menu_references["fake_position_indicator_background_color"], ["flag"] = "fake_position_indicator_background_transparency", ["old"] = 1, ["new"] = 1},
+            }
+
+            for i = 1, #legacy do
+                local data = legacy[i]
+
+                if flags[data["flag"]] == data["old"] then
+                    data["element"]:set_colorpicker_transparency(data["new"])
+                end
+            end
+        end
+
+        migrate_fake_position_indicator_transparency()
+        create_connection(menu["on_config_loaded"], migrate_fake_position_indicator_transparency)
+
+        local fake_position_indicator_offset = vector3_new(0, 0.5, 0)
+        local fake_position_indicator_visible = false
+        local fake_position_indicator_circle = nil
+        local fake_position_indicator_image = nil
+        local fake_position_indicator_glow = nil
+        -- The colorpicker value is opacity here, so the drawing target is 1 - value.
+        -- Defaults mirror fakepos.lua (icon 0.15, glow 0.75, background 0.55
+        -- drawing transparency) instead of da hood's solid black badge.
+        local fake_position_indicator_shadow_transparency = 1 - (flags["fake_position_indicator_glow_transparency"] or 1)
+        local fake_position_indicator_circle_transparency = 1 - (flags["fake_position_indicator_background_transparency"] or 1)
+        local fake_position_indicator_image_transparency = 1 - (flags["fake_position_indicator_icon_transparency"] or 1)
+
+        local function fake_position_indicator_show()
+            if fake_position_indicator_glow then
+                fake_position_indicator_glow["Visible"] = true
+            end
+
+            if fake_position_indicator_image then
+                fake_position_indicator_image["Visible"] = true
+            end
+
+            if fake_position_indicator_circle then
+                fake_position_indicator_circle["Visible"] = true
+            end
+
+            fake_position_indicator_visible = true
+        end
+
+        hide_fake_position_indicator = function()
+            fake_position_indicator_visible = false
+            fake_position_indicator_last_pos = nil
+
+            if fake_position_indicator_glow then
+                fake_position_indicator_glow["Visible"] = false
+            end
+
+            if fake_position_indicator_image then
+                fake_position_indicator_image["Visible"] = false
+            end
+
+            if fake_position_indicator_circle then
+                fake_position_indicator_circle["Visible"] = false
+            end
+        end
+
+        local render_fake_position_indicator = LPH_JIT_MAX(function(dt)
+            if not fake_position_indicator_circle then
+                return
+            end
+
+            -- Nothing may stay on screen unless the freeze is actually running.
+            -- The toggle is checked too so a stale anchor cannot leave a badge
+            -- behind after fake position is disabled.
+            if not (fake_position_active and fake_position_wanted and fake_position_anchor and genv._juju_fake_position_active) then
+                if fake_position_indicator_visible then
+                    hide_fake_position_indicator()
+                end
+                return
+            end
+
+            local pos, on_screen = world_to_viewport_point(camera, fake_position_anchor["Position"])
+
+            if not on_screen then
+                if fake_position_indicator_visible then
+                    hide_fake_position_indicator()
+                end
+                return
+            end
+
+            if fake_position_smooth then
+                if not fake_position_indicator_last_pos then
+                    fake_position_indicator_last_pos = pos
+                end
+
+                -- frame-rate independent and bounded, so low FPS stays smooth
+                -- instead of snapping or overshooting after a lag spike
+                local smooth_factor = 1 - math["exp"](-dt*4^2)
+                pos = fake_position_indicator_last_pos + (pos - fake_position_indicator_last_pos) * smooth_factor
+            end
+
+            fake_position_indicator_last_pos = pos
+
+            if not fake_position_indicator_visible then
+                fake_position_indicator_show()
+            end
+
+            local pos2, _ = world_to_viewport_point(camera, fake_position_anchor["Position"] + fake_position_indicator_offset)
+
+            local size = clamp((pos["Y"]-pos2["Y"])*10, 35, 45)
+
+            local center = vector2_new(pos["X"], pos["Y"])
+            local radius = size/2
+
+            fake_position_indicator_circle["Radius"] = radius
+            fake_position_indicator_circle["Position"] = center
+
+            local image_size = vector2_new(size*0.6, size*0.6)
+            fake_position_indicator_image["Position"] = center - image_size/2
+            fake_position_indicator_image["Size"] = image_size
+
+            fake_position_indicator_glow["Radius"] = radius*1.1
+            fake_position_indicator_glow["Position"] = center
+        end)
+
+        local create_drawing = identifyexecutor() == "Wave" and create_fake_drawing or create_real_drawing
+
+        local function set_fake_position_indicator(value)
+            menu_references["smooth_fake_position_indicator"]:set_visible(value)
+            menu_references["fake_position_indicator_background_color"]:set_visible(value)
+            menu_references["fake_position_indicator_icon_color"]:set_visible(value)
+            menu_references["fake_position_indicator_glow_color"]:set_visible(value)
+
+            fake_position_indicator_last_pos = nil
+
+            for i = 1, #heartbeat do
+                if heartbeat[i] == render_fake_position_indicator then
+                    remove(heartbeat, i)
+                    break
+                end
+            end
+
+            hide_fake_position_indicator()
+
+            if fake_position_indicator_circle then
+                fake_position_indicator_circle:Destroy()
+                fake_position_indicator_circle = nil
+            end
+
+            if fake_position_indicator_image then
+                fake_position_indicator_image:Destroy()
+                fake_position_indicator_image = nil
+            end
+
+            if fake_position_indicator_glow then
+                fake_position_indicator_glow:Destroy()
+                fake_position_indicator_glow = nil
+            end
+
+            if value then
+                -- Real circles instead of rounded images: some Drawing backends
+                -- ignore Rounding on Image objects, which rendered the old
+                -- indicator as a black square. The eye icon stays an Image.
+                -- High ZIndex keeps other overlay drawings from covering the
+                -- eye or drawing a second badge on top of this one.
+                fake_position_indicator_glow = create_drawing("Circle", {
+                    ["Filled"] = true,
+                    ["Radius"] = 34,
+                    ["Color"] = flags["fake_position_indicator_glow_color"],
+                    ["Transparency"] = fake_position_indicator_shadow_transparency,
+                    ["ZIndex"] = 50,
+                    ["Visible"] = false,
+                })
+
+                fake_position_indicator_circle = create_drawing("Circle", {
+                    ["Filled"] = true,
+                    ["Radius"] = 30,
+                    ["Color"] = flags["fake_position_indicator_background_color"],
+                    ["Transparency"] = fake_position_indicator_circle_transparency,
+                    ["ZIndex"] = 51,
+                    ["Visible"] = false,
+                })
+
+                fake_position_indicator_image = create_drawing("Image", {
+                    ["Color"] = flags["fake_position_indicator_icon_color"],
+                    ["Transparency"] = fake_position_indicator_image_transparency,
+                    ["ZIndex"] = 52,
+                    ["Visible"] = false,
+                    ["Data"] = fake_position_indicator_data,
+                    ["Position"] = vector2_new(0, 0),
+                    ["Size"] = vector2_new(29, 29),
+                })
+
+                heartbeat[#heartbeat+1] = render_fake_position_indicator
+            end
+        end
+
+        create_connection(menu_references["fake_position_indicator"]["on_toggle_change"], set_fake_position_indicator)
+        set_fake_position_indicator(fake_position_indicator_enabled)
+
+        create_connection(menu_references["smooth_fake_position_indicator"]["on_toggle_change"], function(value)
+            fake_position_indicator_last_pos = nil
+            fake_position_smooth = value
+        end)
+
+        create_connection(menu_references["fake_position_indicator_glow_color"]["on_color_change"], function(value)
+            if fake_position_indicator_glow then
+                fake_position_indicator_glow["Color"] = value
+            end
+        end)
+
+        create_connection(menu_references["fake_position_indicator_glow_color"]["on_transparency_change"], function(value)
+            fake_position_indicator_shadow_transparency = -value+1
+
+            if fake_position_indicator_glow then
+                fake_position_indicator_glow["Transparency"] = -value+1
+            end
+        end)
+
+        create_connection(menu_references["fake_position_indicator_icon_color"]["on_color_change"], function(value)
+            if fake_position_indicator_image then
+                fake_position_indicator_image["Color"] = value
+            end
+        end)
+
+        create_connection(menu_references["fake_position_indicator_icon_color"]["on_transparency_change"], function(value)
+            fake_position_indicator_image_transparency = -value+1
+
+            if fake_position_indicator_image then
+                fake_position_indicator_image["Transparency"] = -value+1
+            end
+        end)
+
+        create_connection(menu_references["fake_position_indicator_background_color"]["on_color_change"], function(value)
+            if fake_position_indicator_circle then
+                fake_position_indicator_circle["Color"] = value
+            end
+        end)
+
+        create_connection(menu_references["fake_position_indicator_background_color"]["on_transparency_change"], function(value)
+            fake_position_indicator_circle_transparency = -value+1
+
+            if fake_position_indicator_circle then
+                fake_position_indicator_circle["Transparency"] = -value+1
             end
         end)
     end
