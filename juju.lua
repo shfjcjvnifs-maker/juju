@@ -32726,8 +32726,6 @@ local anti_ban_watch_child = function(child)
 
     anti_ban_seen[child] = true
 
-    warn("[juju anti ban] BodyEffects marker: " .. tostring(child["Name"]))
-
     -- ValueBase children (BoolValue, StringValue, ...) hold the state; their
     -- Value changes are the interesting part.
     if child:IsA("ValueBase") then
@@ -33070,44 +33068,6 @@ end)
         state["baseline"] = false
     end)
 end)()
-
--- > ( reset after execute )
-
--- The character that was already up when the hub was executed was built before
--- any of its hooks existed, so it can still be carrying what the previous
--- session left on it -- a tool, a skin, an effect -- and every per-character
--- feature sets itself up on the spawn it saw. One reset of that body gives the
--- hub a character it watched spawn from the start.
---
--- Only the body that existed at load is reset. One that arrives afterwards --
--- from the menu, from a death already in progress -- grew up under the hub's
--- hooks and is exactly what the reset is meant to produce, so killing it would
--- be a second death for nothing. The snapshot is taken once, here; nothing
--- polls for a character to kill.
-do
-    local character = local_player["Character"]
-    local humanoid = character and character:FindFirstChildOfClass("Humanoid")
-
-    if humanoid and humanoid["Health"] > 0 then
-        spawn(function()
-            -- Let the menu and the character hooks finish setting up before the
-            -- respawn replaces the body.
-            wait(1.5)
-
-            -- A death, a respawn or a teleport in the meantime has already given
-            -- the hub a body it saw spawn; the one this was meant for is gone.
-            if local_player["Character"] ~= character then
-                return
-            end
-
-            humanoid = character:FindFirstChildOfClass("Humanoid")
-
-            if humanoid and humanoid["Health"] > 0 then
-                humanoid["Health"] = 0
-            end
-        end)
-    end
-end
 
 end, function(err)
     local ok, trace = pcall(debug.traceback, "", 2)
