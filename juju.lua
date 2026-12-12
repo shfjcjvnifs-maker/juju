@@ -25146,6 +25146,20 @@ local backtrack_data = {}
 
                         local pos = ragebot_aim_position
 
+                        -- Automatic extrapolation for the auto fire packet: lead
+                        -- the solved point along the body's sampled velocity by
+                        -- the ping-based auto lead. Internal, no setting; a
+                        -- backtrack, defensive, manipulated or forced point is a
+                        -- deliberate other frame and keeps what was solved.
+                        if not did_defensive
+                            and not flags["auto_fire_at_backtrack"]
+                            and not ragebot_manipulation
+                            and not juju_runtime_state.ragebot_force_position
+                            and not did_custom_aim
+                        then
+                            pos = pos + (target_velocity or vector3_zero) * (local_ping/500)
+                        end
+
                         -- The packet leaves from the muzzle, the same origin the
                         -- namecall hook, the automatic gun and the triggerbot send.
                         -- A shot reported from the root starts the server's ray
