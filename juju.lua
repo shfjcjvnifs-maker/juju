@@ -2,9 +2,6 @@ repeat task["wait"]() until game:IsLoaded()
 
 local __juju_ok, __juju_err = xpcall(function()
 
--- juju.lua targets the main Da Hood place. Copies and custom hoods are routed
--- to jujuHC.lua by Loader.lua, which is universal; this build's data offsets
--- assume the main game.
 if game["PlaceId"] ~= 2788229376 then
     warn("[juju] this build runs only in the main Da Hood place; use Loader.lua")
     return
@@ -11898,12 +11895,10 @@ do
     -- >> ( redeem codes )
 
     create_connection(menu_references["utility_section"]:create_element({["name"] = "redeem codes"}, {["button"] = {}})["on_clicked"], function()
-        -- Codes written into the script are redeemed first, whether or not the
-        -- page below still lists them. The page only adds to them.
-        local codes = {"TURKEY!"}
+        local codes = {"TURKEY!", "SIGNME", "BUDDY", "PAW"}
 
         local ok, html = pcall(function()
-            return game:HttpGet("https://gamerant.com/roblox-da-hood-codes/")
+            return game:HttpGet("https://progameguides.com/roblox/roblox-da-hood-codes-2/")
         end)
 
         if ok then
