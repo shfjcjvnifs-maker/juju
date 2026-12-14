@@ -8606,21 +8606,29 @@ local ragebot_silent_shot_time = 0
 -- Da Hood kicks a client that sends more than 200 shoot packets in a second,
 -- and "exceeded limit 200" is that kick. Every sender spends from this one
 -- bucket before it writes a packet: auto fire's volley, rapid fire, the
--- triggerbot and the automatic gun. The burst is kept small so a full bucket
--- plus one second of refill stays under the game's ceiling (30 + 150 = 180),
--- and no combination of toggles or gun counts can add up past it.
+-- triggerbot and the automatic gun. The burst is sized so a full bucket plus
+-- one second of refill stays under the game's ceiling (26 + 172 = 198), and
+-- no combination of toggles or gun counts can add up past it.
 --
 -- The bucket lives in getgenv() instead of a local on purpose: this script is
 -- already at the 200 local register ceiling of its top-level chunk, and a
 -- table plus four counters declared here is what pushes the compiler over it.
+-- The barrel resolver and the per-frame shot count live on the same table for
+-- the same reason.
 getgenv()["juju_shoot_rate"] = {
-    limit = 150,
-    burst = 30,
-    tokens = 30,
+    limit = 172,
+    burst = 26,
+    tokens = 26,
     tick = 0,
+    barrel_bias = Vector3.new(0, 3, 0),
+    clip_params = RaycastParams.new(),
 }
 
-getgenv()["juju_shoot_rate"]["reserve"] = function()
+getgenv()["juju_shoot_rate"]["clip_params"]["FilterType"] = Enum["RaycastFilterType"]["Exclude"]
+
+-- Tops the bucket up for the time since the last read and returns the tokens
+-- it holds. Reading never spends one.
+getgenv()["juju_shoot_rate"]["refill"] = function()
     local budget = getgenv()["juju_shoot_rate"]
     local now = clock()
     local elapsed = budget.tick == 0 and 0 or (now - budget.tick)
@@ -8628,12 +8636,64 @@ getgenv()["juju_shoot_rate"]["reserve"] = function()
     budget.tick = now
     budget.tokens = math["min"](budget.burst, budget.tokens + elapsed * budget.limit)
 
-    if budget.tokens < 1 then
+    return budget.tokens
+end
+
+getgenv()["juju_shoot_rate"]["reserve"] = function()
+    local budget = getgenv()["juju_shoot_rate"]
+
+    if budget.refill() < 1 then
         return false
     end
 
     budget.tokens = budget.tokens - 1
     return true
+end
+
+-- How many packets one trigger pull may send this frame, across all of its
+-- guns. With a fire cooldown every gun fires once. With no cooldown each gun
+-- may fire 3; while rapid fire boosts the pull it drains the whole bucket in
+-- one frame so the volley lands together. Never less than one per gun, so the
+-- caller's round robin gives every gun its first shot before any gets a second.
+getgenv()["juju_shoot_rate"]["shots"] = function(cooldown, boost, guns)
+    local budget = getgenv()["juju_shoot_rate"]
+    local gun_count = math["max"](1, guns or 1)
+
+    if cooldown and cooldown > 0 then
+        return gun_count
+    end
+
+    local pull_max = boost and budget.burst or gun_count * 3
+
+    return math["max"](gun_count, math["min"](pull_max, math["floor"](budget.refill())))
+end
+
+-- The point the packet leaves from: the gun's handle when it sits within 6
+-- studs of the root, 3 studs above the root otherwise. A wall between the
+-- root and that point pulls the start back to just in front of the wall, so
+-- the server's ray never begins inside geometry.
+getgenv()["juju_shoot_rate"]["barrel"] = function(rig, root_position, grip)
+    local budget = getgenv()["juju_shoot_rate"]
+    local start = root_position + budget.barrel_bias
+
+    if grip and grip["Parent"] and (grip["Position"] - root_position)["Magnitude"] <= 6 then
+        start = grip["Position"]
+    end
+
+    local delta = start - root_position
+    local span = delta["Magnitude"]
+
+    if span > 0.1 then
+        budget.clip_params["FilterDescendantsInstances"] = {rig}
+
+        local obstruction = workspace["Raycast"](workspace, root_position, delta, budget.clip_params)
+
+        if obstruction and (obstruction["Position"] - root_position)["Magnitude"] < span - 0.05 then
+            start = obstruction["Position"] - (delta / span) * 0.25
+        end
+    end
+
+    return start
 end
 
 -- Whether follow target keeps moving on a knocked target. Its own "stop if"
@@ -9522,11 +9582,6 @@ end
 
 local shot_count = 0
 
--- Hook auto fire sends through the original namecall the remote hook captures
--- below. The ragebot calls it once the remote is hooked; until then it is nil
--- and auto fire falls back to the wrapped event call.
-local hook_shoot = nil
-
 do
     -- >> ( variables )
 
@@ -10037,26 +10092,6 @@ do
     end
 
     setrawmetatable(event, new)
-
-    -- Hook auto fire. The ragebot solves the shot and this sends it straight to
-    -- the event: one packet per trigger pull, nothing rewriting it a second time
-    -- and no tool cooldown in the way, so it fires at the remote mode's rate with
-    -- the same always-fire behaviour.
-    local fire_server = event["FireServer"]
-
-    hook_shoot = LPH_NO_VIRTUALIZE(function(handle, origin, position, part, direction)
-        -- A tracer failure must not look like a failed shot: the packet goes out
-        -- either way, otherwise the caller would send a second one as fallback.
-        -- "dont render" is read from the shot marker, the same source the remote
-        -- path reads, so hook mode hides the tracer exactly when remote does.
-        if not ragebot_shot_hidden() then
-            pcall(emit_local_bullet_tracer, position)
-        end
-
-        -- Dot call: the method is indexed and called directly instead of through
-        -- the __namecall hook, so the shot is not rewritten a second time.
-        return fire_server(event, "ShootGun", handle, origin, position, part, direction)
-    end)
 end
 
 -- > ( shop )
@@ -22692,13 +22727,6 @@ local backtrack_data = {}
         menu_references["ragebot_enabled"] = menu_references["general_section"]:create_element({["name"] = "ragebot"}, {["toggle"] = {["flag"] = "ragebot"}})
         menu_references["auto_fire"] = menu_references["general_section"]:create_element({["name"] = "auto fire"}, {["toggle"] = {["flag"] = "auto_fire", ["default"] = false}})
         menu_references["auto_fire_settings"] = menu_references["auto_fire"]:create_settings()
-        -- Two ways to put the shot on the server, both firing on the same fire
-        -- cooldown and with the same always-fire behaviour. "remote" sends the
-        -- packet through the event, so it passes the namecall hook on the way
-        -- out. "hook" sends the solved shot through the event method itself, from
-        -- the hook layer: nothing rewrites it a second time and no tool cooldown
-        -- or activation gate sits between the trigger and the server.
-        menu_references["auto_fire_mode"] = menu_references["auto_fire_settings"]:create_element({["name"] = "mode"}, {["dropdown"] = {["flag"] = "auto_fire_mode", ["options"] = {"remote", "hook"}, ["default"] = {"remote"}, ["requires_one"] = true}})
         menu_references["auto_fire_at_target_vehicle"] = menu_references["auto_fire_settings"]:create_element({["name"] = "at target vehicle"}, {["toggle"] = {["flag"] = "auto_fire_at_target_vehicle", ["default"] = true}})
         menu_references["auto_fire_at_backtrack"] = menu_references["auto_fire_settings"]:create_element({["name"] = "at backtrack"}, {["toggle"] = {["flag"] = "auto_fire_at_backtrack", ["default"] = false}})
         menu_references["auto_fire_always_fire"] = menu_references["auto_fire_settings"]:create_element({["name"] = "always fire"}, {["toggle"] = {["flag"] = "auto_fire_always_fire", ["default"] = true}})
@@ -22723,46 +22751,13 @@ local backtrack_data = {}
         menu_references["auto_equip_settings"] = menu_references["auto_equip"]:create_settings()
         menu_references["auto_equip_unequip_when"] = menu_references["auto_equip_settings"]:create_element({["name"] = "unequip when"}, {["dropdown"] = {["flag"] = "auto_equip_unequip_when", ["default"] = {"no target"}, ["options"] = {"no target"}, ["multi"] = true}})
         menu_references["auto_equip_gun"] = menu_references["auto_equip_settings"]:create_element({["name"] = "gun"}, {["dropdown"] = {["flag"] = "auto_equip_gun", ["default"] = {"rifle"}, ["options"] = {"double-barrel sg", "flintlock", "revolver", "rifle", "ak47", "p90", "lmg", "aug"}, ["requires_one"] = true, ["multi"] = true}})
-        menu_references["auto_fire_defensive"] = menu_references["general_section"]:create_element({["name"] = "spam resolver"}, {["toggle"] = {["flag"] = "auto_fire_defensive", ["default"] = false}})
+        menu_references["auto_fire_defensive"] = menu_references["general_section"]:create_element({["name"] = "resolver"}, {["toggle"] = {["flag"] = "auto_fire_defensive", ["default"] = false}})
         menu_references["auto_fire_defensive_settings"] = menu_references["auto_fire_defensive"]:create_settings()
-        menu_references["resolver_mode"] = menu_references["auto_fire_defensive_settings"]:create_element({["name"] = "resolver mode"}, {["dropdown"] = {["flag"] = "resolver_mode", ["options"] = {"normal", "confidence"}, ["default"] = {"normal"}, ["requires_one"] = true}})
-        -- The confidence settings are part of the resolver settings, not a
-        -- popup of their own: they sit under the mode that uses them, and the
-        -- two modes are swapped for each other, never shown together.
-        menu_references["confidence_refresh_time"] = menu_references["auto_fire_defensive_settings"]:create_element({["name"] = "refresh time"}, {["slider"] = {["flag"] = "confidence_refresh_time", ["min"] = 0, ["max"] = 10, ["default"] = 3, ["decimals"] = 1, ["suffix"] = "s"}})
-        menu_references["confidence_forgiveness"] = menu_references["auto_fire_defensive_settings"]:create_element({["name"] = "forgiveness"}, {["slider"] = {["flag"] = "confidence_forgiveness", ["min"] = 0, ["max"] = 20, ["default"] = 14.4, ["decimals"] = 1}})
-        menu_references["confidence_void_bonus"] = menu_references["auto_fire_defensive_settings"]:create_element({["name"] = "out of void bonus"}, {["slider"] = {["flag"] = "confidence_void_bonus", ["min"] = 0, ["max"] = 12, ["default"] = 5, ["decimals"] = 1}})
-        menu_references["confidence_distance_penalty"] = menu_references["auto_fire_defensive_settings"]:create_element({["name"] = "distance based penalty"}, {["slider"] = {["flag"] = "confidence_distance_penalty", ["min"] = 0, ["max"] = 5, ["default"] = 2, ["decimals"] = 1, ["suffix"] = "x"}})
         menu_references["void_spam_resolver_position_weight"] = menu_references["auto_fire_defensive_settings"]:create_element({["name"] = "normal position trust"}, {["slider"] = {["flag"] = "void_spam_resolver_position_weight", ["min"] = 0.1, ["max"] = 5, ["default"] = 1.5, ["decimals"] = 2}})
         menu_references["void_spam_resolver_forget_rate"] = menu_references["auto_fire_defensive_settings"]:create_element({["name"] = "forget rate"}, {["slider"] = {["flag"] = "void_spam_resolver_forget_rate", ["min"] = 0, ["max"] = 1000, ["default"] = 80, ["decimals"] = 2, ["suffix"] = "%"}})
         menu_references["void_spam_resolver_void_weight"] = menu_references["auto_fire_defensive_settings"]:create_element({["name"] = "void trust"}, {["slider"] = {["flag"] = "void_spam_resolver_void_weight", ["min"] = 0.1, ["max"] = 5, ["default"] = 0.2, ["decimals"] = 2}})
         menu_references["void_spam_resolver_accuracy"] = menu_references["auto_fire_defensive_settings"]:create_element({["name"] = "accuracy"}, {["slider"] = {["flag"] = "void_spam_resolver_accuracy", ["min"] = 5, ["suffix"] = "%", ["max_text"] = "high", ["max"] = 110, ["default"] = 76.82, ["decimals"] = 2}})
         menu_references["void_spam_resolver_lerp"] = menu_references["auto_fire_defensive_settings"]:create_element({["name"] = "lerp % when close"}, {["slider"] = {["flag"] = "void_spam_resolver_lerp", ["min"] = 10, ["suffix"] = "%", ["max_text"] = "instant", ["max"] = 100, ["default"] = 10, ["decimals"] = 1}})
-        -- The two modes are two resolvers with settings of their own, so the
-        -- popup holds one set at a time: the confidence settings while
-        -- confidence is selected, the spam resolver settings while normal is.
-        -- Both sets are always made, and the one the mode does not use is left
-        -- out of the popup, so a change of mode swaps the rows for each other
-        -- instead of laying them over one another.
-        local set_resolver_settings_visible = function(value)
-            -- A plain true/false, never nil: the rows are handed this straight.
-            local confidence = (value and value[1] == "confidence") and true or false
-
-            menu_references["confidence_refresh_time"]:set_visible(confidence)
-            menu_references["confidence_forgiveness"]:set_visible(confidence)
-            menu_references["confidence_void_bonus"]:set_visible(confidence)
-            menu_references["confidence_distance_penalty"]:set_visible(confidence)
-
-            menu_references["void_spam_resolver_position_weight"]:set_visible(not confidence)
-            menu_references["void_spam_resolver_forget_rate"]:set_visible(not confidence)
-            menu_references["void_spam_resolver_void_weight"]:set_visible(not confidence)
-            menu_references["void_spam_resolver_accuracy"]:set_visible(not confidence)
-            menu_references["void_spam_resolver_lerp"]:set_visible(not confidence)
-        end
-
-        menu_references["set_resolver_settings_visible"] = set_resolver_settings_visible
-
-        set_resolver_settings_visible(flags["resolver_mode"])
         menu_references["ragebot_hitbox"] = menu_references["general_section"]:create_element({["name"] = "target hitbox"}, {["dropdown"] = {["flag"] = "ragebot_hitbox", ["options"] = {"head", "root", "torso", "arms", "legs", "randomize"}, ["default"] = {"head"}}})
         -- The hitbox above is the preference order, not a fixed answer: the aim
         -- takes the first limb on it that a ray from the muzzle can see, and
@@ -22772,7 +22767,7 @@ local backtrack_data = {}
         menu_references["resolver_rate"] = menu_references["prediction_settings"]:create_element({["name"] = "resolver rate"}, {["slider"] = {["flag"] = "resolver_rate", ["min"] = 0, ["suffix"] = "s", ["max"] = 0.1, ["default"] = 0.037, ["decimals"] = 4}})
         menu_references["shot_delay"] = menu_references["general_section"]:create_element({["name"] = "shot delay"}, {["slider"] = {["flag"] = "shot_delay", ["min"] = 0, ["max"] = 1000, ["suffix"] = "ms", ["default"] = 0, ["min_text"] = "none"}})
         menu_references["ragebot_field_of_view"] = menu_references["general_section"]:create_element({["name"] = "field of view"}, {["slider"] = {["flag"] = "ragebot_field_of_view", ["min"] = 5, ["max"] = 180, ["suffix"] = "°", ["default"] = 180, ["max_text"] = "full"}})
-        menu_references["fire_cooldown"] = menu_references["general_section"]:create_element({["name"] = "fire cooldown"}, {["slider"] = {["flag"] = "fire_cooldown", ["min"] = 0, ["max"] = 300, ["suffix"] = "ms", ["default"] = 0, ["min_text"] = "none"}})
+        menu_references["fire_cooldown"] = menu_references["general_section"]:create_element({["name"] = "fire cooldown"}, {["slider"] = {["flag"] = "fire_cooldown", ["min"] = 0, ["max"] = 300, ["suffix"] = "ms", ["default"] = 0, ["min_text"] = "fastest", ["max_text"] = "slowest"}})
         menu_references["target_selection"] = menu_references["general_section"]:create_element({["name"] = "target selection"}, {})
         menu_references["target_selection_settings"] = menu_references["target_selection"]:create_settings()
         menu_references["target_selection_notification"] = menu_references["target_selection_settings"]:create_element({["name"] = "notification"}, {["toggle"] = {["flag"] = "target_selection_notification", ["default"] = false}})
@@ -22942,20 +22937,6 @@ local backtrack_data = {}
 
     local automatic = false
     local do_notification = false
-    -- Which path auto fire sends through. The dropdown writes the flag before
-    -- this runs, so a config without it still starts on remote. A saved config
-    -- with both boxes ticked starts on hook: the hooked sender is the same
-    -- packet the remote path would build, sent once.
-    local auto_fire_mode = "remote"
-
-    if flags["auto_fire_mode"] then
-        for i = 1, #flags["auto_fire_mode"] do
-            if flags["auto_fire_mode"][i] == "hook" then
-                auto_fire_mode = "hook"
-                break
-            end
-        end
-    end
     local target_distance = true
     local ragebot_field_of_view = true
     local ragebot_untarget_when_better_target = false
@@ -24278,208 +24259,10 @@ local backtrack_data = {}
     local void_spam_resolver_void_weight = 0.2
     local void_spam_resolver_position_weight = 1.5
 
-    -- Improvement: Track void-only vs mixed entries for better filtering
-    local void_only_entries = {}
-
-    -- One map test for both resolver modes. The map sits within a few thousand
-    -- studs of the origin; void-hide spam parks a body hundreds of thousands
-    -- out. The old normal mode used 9e5 and confidence used 8955, so the two
-    -- modes disagreed about which samples were in the map.
-    local resolver_map_radius = 9e5
-    local resolver_position_in_map = function(position)
-        return position ~= nil and position["Magnitude"] < resolver_map_radius
-    end
-
-    -- A body is a few studs wide; a sample 40 studs from a tracked point is
-    -- not the same body any more. The old 200-stud merge let a spam copy drag
-    -- the real entry towards itself every frame.
-    local resolver_merge_radius = 40
-    local resolver_merge_radius_squared = resolver_merge_radius * resolver_merge_radius
-
-    -- The resolver clusters the body's root, not whichever limb the hitbox
-    -- setting rolled this frame: head and root samples of one body differ by
-    -- studs and split a cluster in two. The current limb offset is added back
-    -- to the resolved root so the shot still lands on the part that was picked.
-    local get_resolver_sample = function(parts, hitbox)
-        local hitbox_position = hitbox and hitbox["Position"]
-        local root = parts and (parts["HumanoidRootPart"] or parts["UpperTorso"] or parts["Head"])
-        local root_position = root and root["Position"]
-
-        if root_position and hitbox_position then
-            local offset = hitbox_position - root_position
-
-            -- A normal limb sits within a few studs of the root. A part much
-            -- further out is being moved on its own (or is a vehicle part), so
-            -- tracking the root would put the offset back on the spam copy.
-            -- Track the part itself in that case, as the old resolver did.
-            if offset["Magnitude"] <= 12 then
-                return root_position, offset
-            end
-
-            return hitbox_position, vector3_zero
-        end
-
-        return hitbox_position or root_position, vector3_zero
-    end
-
-    -- The same lead the ordinary prediction uses, so a resolved point and a
-    -- plain shot are led by the same clock. Prediction 2 is the "disabled" end
-    -- of the slider.
-    local get_resolver_lead = function()
-        return 0
-    end
-
-    -- A sample that jumped far from the last one is a teleport, not a
-    -- direction. The sampler already drops such a velocity, but its answer can
-    -- be a frame old; re-check at the point the lead is applied.
-    local get_resolver_velocity = function(sample_position, last_position)
-        local velocity = target_velocity
-
-        if not velocity or not last_position then
-            return velocity or vector3_zero
-        end
-
-        local dx = sample_position["X"] - last_position["X"]
-        local dy = sample_position["Y"] - last_position["Y"]
-        local dz = sample_position["Z"] - last_position["Z"]
-
-        if dx*dx + dy*dy + dz*dz > 40000 then
-            return vector3_zero
-        end
-
-        return velocity
-    end
-
-    -- The confidence resolver keeps the positions the target's body root was
-    -- seen at. A target that is really standing somewhere shows a cluster of
-    -- samples there; the copies it spams out are spread thin and never gather
-    -- the same count. The aim point is read off the densest cluster, and the
-    -- position the hitbox is at stands whenever no cluster holds up.
-    local confidence_samples = {}
-    local confidence_last_refresh = clock()
-    -- The body the samples and the spam positions belong to. A respawn keeps
-    -- the player data table but replaces the character, and the old body's
-    -- positions must not bias the first shots at the new one.
+    -- The body the spam positions belong to. A respawn keeps the player data
+    -- table but replaces the character, and the old body's positions must not
+    -- bias the first shots at the new one.
     local resolver_character = nil
-    -- The resolver runs at a fixed rate instead of once per frame. A 240 FPS
-    -- client used to fill the 500-sample cap and compare every pair every
-    -- frame; the cache below keeps the answer between samples and the live
-    -- hitbox jump check refreshes it immediately when the target teleports.
-    local confidence_aim = nil
-    local confidence_last_input = nil
-    local confidence_last_sample = 0
-    local confidence_sample_interval = 1/60
-    local confidence_sample_limit = 300
-
-    local confidence_resolve = function(position, now)
-        now = now or clock()
-
-        -- Every call is a sample. The set is the last few seconds of them, not a
-        -- count of them, so the whole set is thrown away and filled again.
-        if now - confidence_last_refresh >= (flags["confidence_refresh_time"] or 3) then
-            confidence_samples = {}
-            confidence_last_refresh = now
-        end
-
-        local samples = confidence_samples
-        samples[#samples+1] = position
-
-        if #samples > confidence_sample_limit then
-            remove(samples, 1)
-        end
-
-        -- Ten samples is the smallest set that can hold a cluster worth reading;
-        -- under it the hitbox position itself is passed straight through.
-        if #samples < 10 then
-            return position
-        end
-
-        local forgiveness = flags["confidence_forgiveness"] or 14.4
-        local hrp = local_parts["HumanoidRootPart"]
-        local nearest_sample = nil
-        local nearest_distance = nil
-
-        -- The radius is read from the sample closest to the local body, not
-        -- from whichever sample happened to arrive last. A target that spams
-        -- into the void would otherwise collapse the radius to one stud and
-        -- hide the real cluster in the map.
-        if hrp then
-            for i = 1, #samples do
-                local sample = samples[i]
-                local distance = (sample - hrp["Position"])["Magnitude"]
-
-                if not nearest_distance or distance < nearest_distance then
-                    nearest_distance = distance
-                    nearest_sample = sample
-                end
-            end
-        end
-
-        -- Out past the map the target's copies are further apart, so the radius
-        -- opens up; close in, the distance penalty pulls it back down so a near
-        -- target is pinned to where it actually is.
-        if resolver_position_in_map(nearest_sample or position) then
-            forgiveness += flags["confidence_void_bonus"] or 5
-        end
-
-        if nearest_distance then
-            forgiveness = clamp(forgiveness - (nearest_distance / 100) * (flags["confidence_distance_penalty"] or 2), 1, 100)
-        end
-
-        -- Squared radius, component sums: the old loop allocated a Vector3 for
-        -- every subtraction and another for every match. The count and the
-        -- centroid are the same, only without the garbage.
-        local forgiveness_squared = forgiveness * forgiveness
-        local count = #samples
-        local best_x, best_y, best_z = nil, nil, nil
-        local best_count = 0
-
-        for i = 1, count do
-            local point = samples[i]
-            local px, py, pz = point["X"], point["Y"], point["Z"]
-            local matches = 0
-            local sum_x, sum_y, sum_z = 0, 0, 0
-            local weight_sum = 0
-
-            for j = 1, count do
-                local other = samples[j]
-                local ox, oy, oz = other["X"], other["Y"], other["Z"]
-                local dx, dy, dz = px - ox, py - oy, pz - oz
-
-                if dx*dx + dy*dy + dz*dz <= forgiveness_squared then
-                    matches += 1
-                    -- Samples are chronological; weighting by index pulls the
-                    -- centroid towards the newest end of a moving trail
-                    -- instead of aiming at the middle of it.
-                    sum_x += ox * j
-                    sum_y += oy * j
-                    sum_z += oz * j
-                    weight_sum += j
-                end
-            end
-
-            if matches >= 4 and matches > best_count then
-                -- A cluster that holds every sample is the whole window. The
-                -- current sample is its newest point, so it is the only one
-                -- that is not a trail behind a moving target; the centroid of
-                -- the whole window would aim where the target was.
-                if matches == count then
-                    return position
-                end
-
-                best_count = matches
-                best_x, best_y, best_z = sum_x / weight_sum, sum_y / weight_sum, sum_z / weight_sum
-            end
-        end
-
-        -- Nothing holds up: the aim point is where the hitbox is, never the
-        -- cluster read off an older set of samples.
-        if best_x then
-            return vector3_new(best_x, best_y, best_z)
-        end
-
-        return position
-    end
 
     set_ragebot_target = LPH_NO_VIRTUALIZE(function(target, message, manual)
         if not target then
@@ -24499,12 +24282,6 @@ local backtrack_data = {}
 
         ragebot_aim_position = nil
         ragebot_aim_part = nil
-        -- The samples belong to the target they were taken on.
-        confidence_samples = {}
-        confidence_last_refresh = clock()
-        confidence_aim = nil
-        confidence_last_input = nil
-        confidence_last_sample = 0
         resolver_character = nil
         -- The solve belongs to the target it was made for.
         ragebot_manipulation = nil
@@ -24755,109 +24532,47 @@ local backtrack_data = {}
 
             if hitbox then
                 local hitbox_position = hitbox["Position"]
-                local sample_position, aim_offset = get_resolver_sample(parts, hitbox)
 
                 -- The manual-shot rewrite in the remote hook fires at this part.
                 ragebot_aim_part = hitbox
 
-                -- A new body invalidates both resolvers. The respawn keeps the
+                -- A new body invalidates the resolver. The respawn keeps the
                 -- player data table, so this is the only place the change is
                 -- seen before the first sample is taken.
                 if target[3] ~= resolver_character then
                     resolver_character = target[3]
                     defensive_positions = {}
-                    void_only_entries = {}
-                    confidence_samples = {}
-                    confidence_aim = nil
-                    confidence_last_input = nil
-                    confidence_last_sample = 0
                     target_last_position = nil
                     target_velocity = vector3_zero
                     juju_runtime_state.ragebot_aim_velocity = nil
                 end
 
                 local current_time = clock()
-                local confidence_mode = (flags["resolver_mode"] and flags["resolver_mode"][1]) == "confidence"
-                local resolver_enabled = flags["auto_fire_defensive"] and true or false
-                local frame_dt = dt or 1/60
-                local highest = nil
-                local highest_weight = 0
 
-                if resolver_enabled and not confidence_mode then
-                    -- One pass decays every position and keeps the current
-                    -- highest. A key can be set to nil during traversal, so the
-                    -- removal scratch table is gone. Squared distance keeps the
-                    -- far-position check free of Vector3 allocations.
-                    local rate = flags["void_spam_resolver_forget_rate"]/20
-
-                    for position, data in defensive_positions do
-                        local time_delta = current_time - data["last_update_time"]
-
-                        if time_delta > 0 then
-                            local dx = position["X"] - sample_position["X"]
-                            local dy = position["Y"] - sample_position["Y"]
-                            local dz = position["Z"] - sample_position["Z"]
-                            local far = dx*dx + dy*dy + dz*dz > resolver_merge_radius_squared
-
-                            data["weight"]-=time_delta*(far and rate*2.5 or rate)
-                            data["last_update_time"] = current_time
-                        end
-
-                        if data["weight"] < 0.1 then
-                            defensive_positions[position] = nil
-                            void_only_entries[position] = nil
-                        elseif data["weight"] > highest_weight then
-                            highest_weight = data["weight"]
-                            highest = position
-                        end
+                local positions_to_remove = {}
+                for position, data in defensive_positions do
+                    local time_delta = current_time - data["last_update_time"]
+                    if time_delta > 0 then
+                        local rate = flags["void_spam_resolver_forget_rate"]/20
+                        data["weight"]-=((position - hitbox_position)["magnitude"] > 200 and time_delta*(rate*2.5) or time_delta*rate)
+                        data["last_update_time"] = current_time
                     end
+
+                    if data["weight"] < 0.1 then
+                        positions_to_remove[#positions_to_remove+1] = position
+                    end
+                end
+
+                for _, position in positions_to_remove do
+                    defensive_positions[position] = nil
                 end
 
                 local old_time = clock()
 
-                if confidence_mode and resolver_enabled then
-                    -- The resolver runs at a fixed 60 Hz and the answer is kept
-                    -- between samples. A hitbox that jumped more than 200 studs
-                    -- is read immediately instead of waiting for the next tick.
-                    local jumped = false
+                ragebot_aim_position = get_predicted_aim_position(target, hitbox)
 
-                    if confidence_last_input then
-                        local dx = sample_position["X"] - confidence_last_input["X"]
-                        local dy = sample_position["Y"] - confidence_last_input["Y"]
-                        local dz = sample_position["Z"] - confidence_last_input["Z"]
-                        jumped = dx*dx + dy*dy + dz*dz > 40000
-                    end
-
-                    -- A jump is a teleport, not a position the target walked
-                    -- to. The old cluster describes the body it left, so it is
-                    -- dropped instead of outvoting the one new sample. The lead
-                    -- is dropped with it: one frame of a teleport is not a
-                    -- direction the target is moving in.
-                    if jumped then
-                        confidence_samples = {}
-                        confidence_aim = nil
-                        confidence_last_refresh = current_time
-                        target_velocity = vector3_zero
-                    end
-
-                    if not confidence_aim or jumped or current_time - confidence_last_sample >= confidence_sample_interval * 0.9 then
-                        confidence_aim = confidence_resolve(sample_position, current_time)
-                        confidence_last_input = sample_position
-                        confidence_last_sample = current_time
-                    end
-
-                    -- The cluster is a root position; the current limb offset
-                    -- puts the shot back on the picked part, and the body's own
-                    -- velocity leads it to where the shot lands.
-                    ragebot_aim_position = confidence_aim + aim_offset + get_resolver_velocity(sample_position, target_last_position) * get_resolver_lead()
-                else
-                    ragebot_aim_position = get_predicted_aim_position(target, hitbox)
-                end
-
-                -- "at backtrack" aims at a hitbox the target was at, which is
-                -- the opposite of what confidence mode is reading the frame for,
-                -- so the mode keeps the point it solved.
-                if flags["auto_fire_at_backtrack"] and not (confidence_mode and resolver_enabled) then
+                -- "at backtrack" aims at a hitbox the target was at.
+                if flags["auto_fire_at_backtrack"] then
                     local data = backtrack_data[target[2]]
 
                     if data then
@@ -24877,119 +24592,43 @@ local backtrack_data = {}
                 -- would die with the block and leave the read outside it always false.
                 did_defensive = false
             
-                if resolver_enabled and not confidence_mode then
-                    local weight_to_add = (resolver_position_in_map(sample_position) and void_spam_resolver_position_weight or void_spam_resolver_void_weight)
-                    local lerp_alpha = 1 - (1 - void_spam_resolver_lerp) ^ (frame_dt * 60)
-                    lerp_alpha = clamp(lerp_alpha, 0, 1)
-
-                    -- Improvement: Adaptive merge radius based on confidence
-                    -- High confidence entries narrow their merge radius for precision tracking
-                    -- Low confidence entries widen their radius to gather samples faster
-                    local adaptive_merge_radius = resolver_merge_radius
-                    local merged_entry_confidence = 0
-                    for position, data in defensive_positions do
-                        if data["weight"] > merged_entry_confidence then
-                            merged_entry_confidence = data["weight"]
-                        end
-                    end
-
-                    -- Scale merge radius: at high confidence, tighten to 20 studs; at low, expand to 60
-                    if merged_entry_confidence > 2 then
-                        adaptive_merge_radius = 20
-                    elseif merged_entry_confidence < 0.5 then
-                        adaptive_merge_radius = 60
-                    end
-                    local adaptive_merge_radius_squared = adaptive_merge_radius * adaptive_merge_radius
-
-                    -- Pick the nearest entry inside the merge radius. The old
-                    -- loop took the first one in table order and rekeyed the
-                    -- table while it was being traversed, which is undefined
-                    -- in Lua and could merge two different positions in one
-                    -- pass.
-                    local merge_position = nil
-                    local merge_data = nil
-                    local merge_distance = nil
+                if flags["auto_fire_defensive"] then
+                    local weight_to_add = (hitbox_position["Magnitude"] < 9e5 and void_spam_resolver_position_weight or void_spam_resolver_void_weight)
+                    local done = false
 
                     for position, data in defensive_positions do
-                        local dx = position["X"] - sample_position["X"]
-                        local dy = position["Y"] - sample_position["Y"]
-                        local dz = position["Z"] - sample_position["Z"]
-                        local distance = dx*dx + dy*dy + dz*dz
+                        if (position - hitbox_position).magnitude <= 200 then
+                            local new_position = position:Lerp(hitbox_position, void_spam_resolver_lerp)
 
-                        -- Improvement: Filter out outliers >25 studs from nearest position
-                        -- This reduces jitter from noise samples while keeping responsiveness
-                        local outlier_threshold_squared = 625 -- 25 studs squared
+                            defensive_positions[new_position] = {
+                                weight = clamp(data.weight + weight_to_add, -1, 18),
+                                last_update_time = current_time
+                            }
+                            defensive_positions[position] = nil
 
-                        if distance <= adaptive_merge_radius_squared and (not merge_distance or distance < merge_distance) then
-                            -- Only accept if not a clear outlier from established positions
-                            if data["weight"] < 0.5 or distance <= outlier_threshold_squared then
-                                merge_position = position
-                                merge_data = data
-                                merge_distance = distance
-                            end
+                            done = true
+                            break
                         end
                     end
 
-                    local merged_position = nil
-                    local merged_weight = nil
-
-                    if merge_position then
-                        -- Improvement: Adaptive lerp based on weight/confidence
-                        -- Low weight (uncertain): high lerp for smooth tracking
-                        -- High weight (confident): lower lerp for responsiveness
-                        local adaptive_lerp = lerp_alpha
-                        if merge_data["weight"] > 2 then
-                            adaptive_lerp = lerp_alpha * 0.5 -- More responsive when confident
-                        elseif merge_data["weight"] < 0.5 then
-                            adaptive_lerp = lerp_alpha * 2 -- More smooth when uncertain
-                        end
-                        adaptive_lerp = clamp(adaptive_lerp, 0, 1)
-
-                        merged_position = merge_position:Lerp(sample_position, adaptive_lerp)
-                        merge_data["weight"] = clamp(merge_data["weight"] + weight_to_add, -1, 18)
-                        merge_data["last_update_time"] = current_time
-                        defensive_positions[merge_position] = nil
-                        defensive_positions[merged_position] = merge_data
-                        merged_weight = merge_data["weight"]
-
-                        -- Improvement: Track if this entry is mixed (has both map and void samples)
-                        if resolver_position_in_map(sample_position) then
-                            void_only_entries[merged_position] = false
-                        end
-                    else
-                        local data = { ["weight"] = weight_to_add, ["last_update_time"] = current_time }
-                        defensive_positions[sample_position] = data
-                        merged_position = sample_position
-                        merged_weight = data["weight"]
-
-                        -- Improvement: Mark new entries as void-only or mixed based on sample
-                        void_only_entries[sample_position] = not resolver_position_in_map(sample_position)
+                    if not done then
+                        defensive_positions[hitbox_position] = { ["weight"] = weight_to_add, ["last_update_time"] = current_time }
                     end
 
-                    -- Only one entry changes weight in the merge, so comparing
-                    -- that one against the decay pass is the old final scan.
-                    if merged_weight > highest_weight then
-                        highest_weight = merged_weight
-                        highest = merged_position
+                    local highest = nil
+                    local highest_weight = 0
+                    for position, data in defensive_positions do
+                        if data["weight"] > highest_weight then
+                            highest_weight = data["weight"]
+                            highest = position
+                        end
                     end
 
                     if highest and highest_weight > void_spam_resolver_accuracy then
-                        -- Improvement: Better void position filtering
-                        -- Void-only entries require higher confidence threshold to fire
-                        local is_void_only = void_only_entries[highest]
-                        local fire_threshold = void_spam_resolver_accuracy
-                        if is_void_only then
-                            fire_threshold = void_spam_resolver_accuracy + 0.5 -- Stricter for void-only
-                        end
-
-                        if highest_weight > fire_threshold then
-                            -- The tracked point is a root position; the current
-                            -- limb offset puts the shot back on the picked part,
-                            -- and the body's velocity leads it to where the shot
-                            -- lands instead of pinning it to the sample.
-                            ragebot_aim_position = highest + aim_offset + get_resolver_velocity(sample_position, target_last_position) * get_resolver_lead()
-                            did_defensive = true
-                        end
+                        ragebot_aim_position = highest
+                        target_velocity = vector3_zero
+                        target_last_position = highest
+                        did_defensive = true
                     end
                 end
             
@@ -25096,7 +24735,7 @@ local backtrack_data = {}
                     -- the target has already left. A backtrack, defensive,
                     -- forced or manipulated point is a deliberate other frame
                     -- and keeps what was solved.
-                    if delay > 0 and not (confidence_mode and resolver_enabled) and not did_defensive and not flags["auto_fire_at_backtrack"] and not ragebot_manipulation and not juju_runtime_state.ragebot_force_position and not did_custom_aim and ragebot_aim_position then
+                    if delay > 0 and not did_defensive and not flags["auto_fire_at_backtrack"] and not ragebot_manipulation and not juju_runtime_state.ragebot_force_position and not did_custom_aim and ragebot_aim_position then
                         ragebot_aim_position = get_predicted_aim_position(target, fire_hitbox, true)
                     end
 
@@ -25141,10 +24780,10 @@ local backtrack_data = {}
 
                         local pos = ragebot_aim_position
 
-                        -- Automatic extrapolation for the auto fire packet: lead
-                        -- the solved point along the body's sampled velocity by
-                        -- the ping-based auto lead. Internal, no setting; a
-                        -- backtrack, defensive, manipulated or forced point is a
+                        -- A plain shot goes at the limb where it is now, with
+                        -- no lead: the server does not predict movement, so a
+                        -- led point is one it never sees. A backtrack,
+                        -- defensive, manipulated or forced point is a
                         -- deliberate other frame and keeps what was solved.
                         if not did_defensive
                             and not flags["auto_fire_at_backtrack"]
@@ -25152,17 +24791,16 @@ local backtrack_data = {}
                             and not juju_runtime_state.ragebot_force_position
                             and not did_custom_aim
                         then
-                            pos = pos + (target_velocity or vector3_zero) * (local_ping/500)
+                            pos = fire_hitbox["Position"]
                         end
 
-                        -- The packet leaves from the muzzle, the same origin the
-                        -- namecall hook, the automatic gun and the triggerbot send.
-                        -- A shot reported from the root starts the server's ray
-                        -- inside the floor or behind the character's own arm, which
-                        -- is a miss no matter where the aim point is. The position
-                        -- is read here, after any shot delay, not from the frame
-                        -- that pulled the trigger.
-                        local origin = local_server_position["p"] + auto_fire_muzzle_offset
+                        -- The packet leaves from each gun's barrel point, read
+                        -- per gun in the loop below. A manipulated or baited
+                        -- shot names its own origin and overrides it for every
+                        -- gun. The position is read here, after any shot delay,
+                        -- not from the frame that pulled the trigger.
+                        local root_position = local_server_position["p"]
+                        local origin = nil
 
                         if ragebot_manipulation then
                             local manip_part = ragebot_manipulation["part"]
@@ -25188,39 +24826,28 @@ local backtrack_data = {}
                         end
 
                         -- One trigger pull is one volley. The cooldown is
-                        -- stamped once for the pull, the beam is drawn once per
-                        -- gun, and every gun sends exactly one packet: the
-                        -- hooked sender in hook mode, the event itself
-                        -- otherwise. The old pass restamped last_fire inside the
-                        -- loop, drew the beam on top of the hook's own tracer,
-                        -- and let the namecall rewrite the packet a second time
-                        -- with its own tracer and bullet result, so one pull
-                        -- looked like several rounds walking gun to gun. Both
-                        -- modes now leave the same solved shot, on the same
-                        -- frame, through one path.
+                        -- stamped once for the pull and the beam is drawn once
+                        -- per gun. With no fire cooldown each gun sends up to 3
+                        -- packets this frame, and while rapid fire is on the
+                        -- pull drains the whole shared bucket (26) at once,
+                        -- split across every gun. With a cooldown each gun sends
+                        -- one. The bucket is the only ceiling: once it is dry
+                        -- the volley ends and the next frame tries again.
                         --
-                        -- The ray is solved once, before the loop, so the whole
-                        -- volley is N copies of one shot: same origin, same aim
-                        -- point, same unit direction. A direction computed per
-                        -- gun (the old handle-position fallback) fanned the
-                        -- bullets out from every muzzle; one ray makes them
-                        -- gather on the solved point and travel dead straight.
-                        -- The direction is aim minus origin, the travel vector
-                        -- rapid fire and the pre-volley auto fire send. A ray
-                        -- too short to normalise fires nothing rather than a
-                        -- per-gun guess.
+                        -- Every gun aims at the same point. Its origin is its
+                        -- own barrel point unless the shot names one.
                         local pull_tick = clock()
-                        local hook_mode = auto_fire_mode == "hook" and hook_shoot ~= nil
-                        local fired = false
-                        local dir = (pos-origin)
-                        local Magnitude = dir["Magnitude"]
-                        local normal = (Magnitude > 0.001 and Magnitude == Magnitude) and dir["Unit"] or nil
+                        local fired_origin = nil
+                        local previous_silent_time = ragebot_silent_shot_time
 
                         -- Visibility is decided once for the whole volley, so
-                        -- every gun in it hides or shows together. A pull with
-                        -- no ray sends no packet, so it must not stamp the
-                        -- hidden-shot marker either.
-                        ragebot_silent_shot_time = (normal and flags["auto_fire_dont_render"]) and pull_tick or 0
+                        -- every gun in it hides or shows together.
+                        ragebot_silent_shot_time = flags["auto_fire_dont_render"] and pull_tick or 0
+
+                        -- Every gun that can fire is solved first, so the
+                        -- pull's budget is split across all of them instead
+                        -- of the first gun spending it alone.
+                        local ready_guns = {}
 
                         for i = 1, #new_local_guns do
                             local entry = new_local_guns[i]
@@ -25230,69 +24857,74 @@ local backtrack_data = {}
 
                             -- An unread ammo value is unknown, not empty: fire and
                             -- let the server reject the shot if the clip is dry.
-                            -- A degenerate volley ray fails every gun the same
-                            -- way: nothing is sent until the aim point is real.
-                            local eligible = normal ~= nil and (ammo == nil or ammo > 0) and handle and handle["Parent"] and tool and tool["Parent"] == local_character and fire_hitbox and fire_hitbox["Parent"] and not target[7] and not target[18] and not fire_forcefield
+                            local eligible = (ammo == nil or ammo > 0) and handle and handle["Parent"] and tool and tool["Parent"] == local_character and fire_hitbox and fire_hitbox["Parent"] and not target[7] and not target[18] and not fire_forcefield
 
                             if eligible then
-                                -- The packet budget is checked before the beam:
-                                -- a shot that cannot leave must not leave a
-                                -- tracer. Out of tokens ends the volley; the
-                                -- trigger tries again next frame with a
-                                -- refilled bucket.
-                                if not getgenv()["juju_shoot_rate"].reserve() then
-                                    break
+                                local gun_origin = origin or getgenv()["juju_shoot_rate"].barrel(local_character, root_position, handle)
+                                local gun_ray = pos - gun_origin
+                                local gun_length = gun_ray["Magnitude"]
+
+                                -- A ray too short to normalise, or NaN, fires
+                                -- nothing from this gun.
+                                if gun_length > 0.001 and gun_length == gun_length then
+                                    ready_guns[#ready_guns + 1] = {entry, handle, gun_origin, gun_ray / gun_length}
                                 end
-
-                                if hook_mode then
-                                    -- The hooked sender draws its own tracer, so
-                                    -- the beam is not called here: two draws for
-                                    -- one packet is the double round this path
-                                    -- used to show.
-                                    local ok = pcall(hook_shoot, handle, origin, pos, fire_hitbox, normal)
-
-                                    -- A failed hook send is carried by the event
-                                    -- once. Never both paths in one pull.
-                                    if not ok then
-                                        event["FireServer"](event, "ShootGun", handle, origin, pos, fire_hitbox, normal)
-                                    end
-                                else
-                                    -- Remote mode keeps the beam the ragebot has
-                                    -- always drawn; "dont render" hides it
-                                    -- through the shot marker.
-                                    if shoot and not ragebot_shot_hidden() then
-                                        setthreadidentity(8)
-                                        pcall(function()
-                                            local env = getfenv(shoot)
-                                            env["require"] = require
-                                            shoot({
-                                                Shooter = local_character,
-                                                Handle = handle,
-                                                ForcedOrigin = origin,
-                                                AimPosition = pos,
-                                                BeamColor = auto_fire_beam_color,
-                                                Range = entry[2] or 1000
-                                            })
-                                            env["require"] = nil
-                                        end)
-                                        setthreadidentity(4)
-                                    end
-
-                                    -- Dot call: the packet is already solved, and
-                                    -- the namecall rewrite would send it again
-                                    -- with a second tracer and bullet result.
-                                    event["FireServer"](event, "ShootGun", handle, origin, pos, fire_hitbox, normal)
-                                end
-
-                                fired = true
                             end
                         end
 
-                        if fired then
+                        local burst = #ready_guns > 0 and getgenv()["juju_shoot_rate"].shots(fire_cooldown, flags["rapid_fire"], #ready_guns) or 0
+
+                        -- Round robin: every gun fires its first shot before
+                        -- any gun fires its second, so all guns shoot even
+                        -- when the bucket runs dry mid volley.
+                        for shot = 1, burst do
+                            local ready = ready_guns[(shot - 1) % #ready_guns + 1]
+                            local handle = ready[2]
+                            local gun_origin = ready[3]
+
+                            -- The packet budget is checked before the beam: a
+                            -- shot that cannot leave must not leave a tracer.
+                            if not getgenv()["juju_shoot_rate"].reserve() then
+                                break
+                            end
+
+                            -- One beam per gun per pull; "dont render" hides it
+                            -- through the shot marker.
+                            if shot <= #ready_guns and shoot and not ragebot_shot_hidden() then
+                                setthreadidentity(8)
+                                pcall(function()
+                                    local env = getfenv(shoot)
+                                    env["require"] = require
+                                    shoot({
+                                        Shooter = local_character,
+                                        Handle = handle,
+                                        ForcedOrigin = gun_origin,
+                                        AimPosition = pos,
+                                        BeamColor = auto_fire_beam_color,
+                                        Range = ready[1][2] or 1000
+                                    })
+                                    env["require"] = nil
+                                end)
+                                setthreadidentity(4)
+                            end
+
+                            -- Dot call: the packet is already solved, and the
+                            -- namecall rewrite would send it again with a
+                            -- second tracer and bullet result.
+                            event["FireServer"](event, "ShootGun", handle, gun_origin, pos, fire_hitbox, ready[4])
+
+                            fired_origin = fired_origin or gun_origin
+                        end
+
+                        if fired_origin then
                             -- The cooldown belongs to the trigger, not to
                             -- whichever gun the loop happened to end on.
                             last_fire = pull_tick
-                            spawn(get_bullet_result, target[2], fire_hitbox, origin, pos, target_velocity, did_defensive, ragebot_manipulation and ragebot_manipulation["target"] == target and ragebot_manipulation["aim_part"] or nil)
+                            spawn(get_bullet_result, target[2], fire_hitbox, fired_origin, pos, target_velocity, did_defensive, ragebot_manipulation and ragebot_manipulation["target"] == target and ragebot_manipulation["aim_part"] or nil)
+                        else
+                            -- Nothing left, so this pull must not claim the
+                            -- hidden-shot marker from an earlier shot.
+                            ragebot_silent_shot_time = previous_silent_time
                         end
                     end
                 end
@@ -25343,7 +24975,6 @@ local backtrack_data = {}
         if ragebot_target and character and ragebot_target[3] == character then
             juju_runtime_state.ragebot_force_position = position
             defensive_positions = {}
-            void_only_entries = {}
             delay(timer or local_ping/500, function()
                 juju_runtime_state.ragebot_force_position = nil
             end)
@@ -25374,32 +25005,11 @@ local backtrack_data = {}
     
     create_connection(menu_references["auto_fire_defensive"]["on_toggle_change"], function(value)
         defensive_positions = {}
-        void_only_entries = {}
-        confidence_samples = {}
-        confidence_last_refresh = clock()
-        confidence_aim = nil
-        confidence_last_input = nil
-        confidence_last_sample = 0
         resolver_character = nil
     end)
 
     create_connection(menu_references["target_selection_notification"]["on_toggle_change"], function(value)
         do_notification = value
-    end)
-
-    create_connection(menu_references["resolver_mode"]["on_dropdown_change"], function(value)
-        menu_references["set_resolver_settings_visible"](value)
-
-        -- Both resolvers keep state of their own, and neither one's belongs to
-        -- the mode that is now on.
-        confidence_samples = {}
-        confidence_last_refresh = clock()
-        confidence_aim = nil
-        confidence_last_input = nil
-        confidence_last_sample = 0
-        resolver_character = nil
-        defensive_positions = {}
-        void_only_entries = {}
     end)
 
 
@@ -25424,23 +25034,6 @@ local backtrack_data = {}
         auto_fire_always_fire = value
     end)
 
-    create_connection(menu_references["auto_fire_mode"]["on_dropdown_change"], function(value)
-        -- Hook wins when both boxes are ticked: it sends the same packet the
-        -- remote path builds, straight through the event method and once.
-        local mode = "remote"
-
-        if value then
-            for i = 1, #value do
-                if value[i] == "hook" then
-                    mode = "hook"
-                    break
-                end
-            end
-        end
-
-        auto_fire_mode = mode
-    end)
-
     do
         local ragebot_player_status_changed_connection = nil
         local ragebot_local_tool_equipped_connection = nil
@@ -25451,7 +25044,6 @@ local backtrack_data = {}
         create_connection(menu_references["ragebot_enabled"]["on_toggle_change"], LPH_JIT_MAX(function(value)
             targets = {}
             defensive_positions = {}
-            void_only_entries = {}
 
             if ragebot_target then
                 set_ragebot_target(nil, nil)
@@ -25996,11 +25588,13 @@ local backtrack_data = {}
                 return
             end
 
-            local origin = local_server_position["p"] + vector3_new(0.004,3.0208,-0.048)
+            -- The same barrel point auto fire sends from, so both senders start
+            -- the server's ray at one place.
+            local origin = getgenv()["juju_shoot_rate"].barrel(local_character, local_server_position["p"], handle)
             local pos = result["Position"]
             local direction = (pos-origin)
 
-            if direction["Magnitude"] <= 0.001 then
+            if direction["Magnitude"] <= 0.001 or direction["Magnitude"] ~= direction["Magnitude"] then
                 return
             end
 
