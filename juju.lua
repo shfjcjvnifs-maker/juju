@@ -8650,6 +8650,17 @@ getgenv()["juju_shoot_rate"]["reserve"] = function()
     return true
 end
 
+getgenv()["juju_shoot_rate"]["reserve_many"] = function(count)
+    local budget = getgenv()["juju_shoot_rate"]
+
+    if budget.refill() < count then
+        return false
+    end
+
+    budget.tokens = budget.tokens - count
+    return true
+end
+
 -- How many packets one trigger pull may send this frame, across all of its
 -- guns. With a fire cooldown every gun fires once. With no cooldown each gun
 -- may fire 3; while rapid fire boosts the pull it drains the whole bucket in
@@ -8711,6 +8722,7 @@ local auto_equip_gun_name_of = {
     ["double-barrel sg"] = "[Double-Barrel SG]",
     ["flintlock"] = "[Flintlock]",
     ["revolver"] = "[Revolver]",
+    ["deagle"] = "[Deagle]",
     ["rifle"] = "[Rifle]",
     ["ak47"] = "[AK47]",
     ["p90"] = "[P90]",
@@ -22750,7 +22762,7 @@ local backtrack_data = {}
         menu_references["auto_equip"] = menu_references["general_section"]:create_element({["name"] = "auto equip"}, {["toggle"] = {["flag"] = "auto_equip", ["default"] = false}})
         menu_references["auto_equip_settings"] = menu_references["auto_equip"]:create_settings()
         menu_references["auto_equip_unequip_when"] = menu_references["auto_equip_settings"]:create_element({["name"] = "unequip when"}, {["dropdown"] = {["flag"] = "auto_equip_unequip_when", ["default"] = {"no target"}, ["options"] = {"no target"}, ["multi"] = true}})
-        menu_references["auto_equip_gun"] = menu_references["auto_equip_settings"]:create_element({["name"] = "gun"}, {["dropdown"] = {["flag"] = "auto_equip_gun", ["default"] = {"rifle"}, ["options"] = {"double-barrel sg", "flintlock", "revolver", "rifle", "ak47", "p90", "lmg", "aug"}, ["requires_one"] = true, ["multi"] = true}})
+        menu_references["auto_equip_gun"] = menu_references["auto_equip_settings"]:create_element({["name"] = "gun"}, {["dropdown"] = {["flag"] = "auto_equip_gun", ["default"] = {"rifle"}, ["options"] = {"double-barrel sg", "flintlock", "revolver", "deagle", "rifle", "ak47", "p90", "lmg", "aug"}, ["requires_one"] = true, ["multi"] = true}})
         menu_references["auto_fire_defensive"] = menu_references["general_section"]:create_element({["name"] = "resolver"}, {["toggle"] = {["flag"] = "auto_fire_defensive", ["default"] = false}})
         menu_references["auto_fire_defensive_settings"] = menu_references["auto_fire_defensive"]:create_settings()
         menu_references["void_spam_resolver_position_weight"] = menu_references["auto_fire_defensive_settings"]:create_element({["name"] = "normal position trust"}, {["slider"] = {["flag"] = "void_spam_resolver_position_weight", ["min"] = 0.1, ["max"] = 5, ["default"] = 1.5, ["decimals"] = 2}})
@@ -22876,7 +22888,7 @@ local backtrack_data = {}
         menu_references["auto_loadout"] = menu_references["utility_section"]:create_element({["name"] = "auto loadout"}, {["toggle"] = {["flag"] = "auto_loadout"}})
         menu_references["auto_loadout_settings"] = menu_references["auto_loadout"]:create_settings()
         menu_references["auto_loadout_disable_when"] = menu_references["auto_loadout_settings"]:create_element({["name"] = "disable when"}, {["dropdown"] = {["flag"] = "auto_loadout_disable_when", ["options"] = {"below x health", "forcefield"}, ["multi"] = true, ["requires_one"] = false, ["default"] = {"forcefield"}}})
-        menu_references["auto_loadout_guns"] = menu_references["auto_loadout_settings"]:create_element({["name"] = "guns"}, {["dropdown"] = {["flag"] = "auto_loadout_guns", ["options"] = {"double-barrel sg", "tacticalshotgun", "flintlock", "revolver", "rifle", "knife", "ak47", "aug", "lmg"}, ["multi"] = true, ["requires_one"] = true, ["default"] = {"rifle"}}})
+        menu_references["auto_loadout_guns"] = menu_references["auto_loadout_settings"]:create_element({["name"] = "guns"}, {["dropdown"] = {["flag"] = "auto_loadout_guns", ["options"] = {"double-barrel sg", "tacticalshotgun", "flintlock", "revolver", "deagle", "rifle", "knife", "ak47", "aug", "lmg"}, ["multi"] = true, ["requires_one"] = true, ["default"] = {"rifle"}}})
         menu_references["auto_loadout_ammo"] = menu_references["auto_loadout_settings"]:create_element({["name"] = "ammo"}, {["slider"] = {["flag"] = "auto_loadout_ammo", ["min"] = 0, ["max"] = 50, ["default"] = 5, ["suffix"] = "x"}})
         menu_references["auto_loadout_health"] = menu_references["auto_loadout_settings"]:create_element({["name"] = "health"}, {["slider"] = {["flag"] = "auto_loadout_health", ["min"] = 10, ["max"] = 100, ["default"] = 50, ["suffix"] = "%"}})
         menu_references["auto_loadout_health"]:set_visible(false)
@@ -23794,6 +23806,7 @@ local backtrack_data = {}
         end
 
         if module then
+            juju_runtime_state.gun_handler = module
             local direct = module["shoot"]
 
             if is_gun_func(direct) then
@@ -24881,10 +24894,13 @@ local backtrack_data = {}
                             local ready = ready_guns[(shot - 1) % #ready_guns + 1]
                             local handle = ready[2]
                             local gun_origin = ready[3]
+                            local gun_tool = ready[1][5] or handle["Parent"]
+                            local is_double_barrel = gun_tool and gun_tool["Name"] == "[Double-Barrel SG]"
+                            local packet_cost = is_double_barrel and 5 or 1
 
                             -- The packet budget is checked before the beam: a
                             -- shot that cannot leave must not leave a tracer.
-                            if not getgenv()["juju_shoot_rate"].reserve() then
+                            if not getgenv()["juju_shoot_rate"].reserve_many(packet_cost) then
                                 break
                             end
 
@@ -24908,10 +24924,44 @@ local backtrack_data = {}
                                 setthreadidentity(4)
                             end
 
-                            -- Dot call: the packet is already solved, and the
-                            -- namecall rewrite would send it again with a
-                            -- second tracer and bullet result.
-                            event["FireServer"](event, "ShootGun", handle, gun_origin, pos, fire_hitbox, ready[4])
+                            -- Every gun client tells its tool's RemoteEvent when a
+                            -- shot starts and ends, around the ShootGun packet(s).
+                            local tool_remote = gun_tool and gun_tool:FindFirstChild("RemoteEvent")
+
+                            if tool_remote then
+                                pcall(tool_remote["FireServer"], tool_remote, "Shoot")
+                            end
+
+                            if is_double_barrel then
+                                -- Double-Barrel SG is five pellets in one shot, each
+                                -- carrying the shotgun's timing, spread sequence and
+                                -- pellet index. All five land on the locked target so
+                                -- one trigger pull matches a manual one-shot.
+                                local gun_handler = juju_runtime_state.gun_handler
+                                local spreads = nil
+                                local spread_sequence = 0
+
+                                if gun_handler and gun_handler["shotgunSpread"] then
+                                    spreads, spread_sequence = gun_handler["shotgunSpread"](gun_tool["Name"])
+                                end
+
+                                local pellet_count = spreads and #spreads > 0 and #spreads or 5
+                                local server_time = workspace["GetServerTimeNow"](workspace)
+                                local pellet_normal = ready[4] * -1
+
+                                for pellet = 1, pellet_count do
+                                    event["FireServer"](event, "ShootGun", handle, gun_origin, pos, fire_hitbox, pellet_normal, server_time, spread_sequence, pellet)
+                                end
+                            else
+                                -- Dot call: the packet is already solved, and the
+                                -- namecall rewrite would send it again with a
+                                -- second tracer and bullet result.
+                                event["FireServer"](event, "ShootGun", handle, gun_origin, pos, fire_hitbox, ready[4])
+                            end
+
+                            if tool_remote then
+                                pcall(tool_remote["FireServer"], tool_remote)
+                            end
 
                             fired_origin = fired_origin or gun_origin
                         end
@@ -27339,6 +27389,7 @@ local backtrack_data = {}
         local auto_loadout_disable_below_health = nil
         local auto_loadout_disable_forcefield = nil
 
+
         local do_auto_loadout = nil
         local auto_loadout_retry = false
 
@@ -27348,7 +27399,7 @@ local backtrack_data = {}
         -- protection is still up, and with "forcefield" picked the whole
         -- loadout returned on it and was never asked again. A guard that
         -- clears on its own now asks for another call instead of giving up.
-        local auto_loadout_call_later = function()
+        local auto_loadout_call_later = function(reason)
             if auto_loadout_retry then
                 return
             end
@@ -27367,8 +27418,9 @@ local backtrack_data = {}
         do_auto_loadout = LPH_JIT_MAX(function()
             local old_hrp = local_parts["HumanoidRootPart"]
 
+
             if not old_hrp then
-                auto_loadout_call_later()
+                auto_loadout_call_later("no character yet")
                 return
             end
 
@@ -27377,12 +27429,12 @@ local backtrack_data = {}
             end
 
             if purchasing and purchasing[6]:find("armor") then
-                auto_loadout_call_later()
+                auto_loadout_call_later("armor purchase in progress")
                 return
             end
 
             if auto_loadout_disable_forcefield and (local_parts["ForceField"] or local_parts["FORCEFIELD"]) then
-                auto_loadout_call_later()
+                auto_loadout_call_later("forcefield active")
                 return
             end
 
@@ -27390,7 +27442,7 @@ local backtrack_data = {}
                 local humanoid = local_parts["Humanoid"]
 
                 if humanoid and humanoid["Health"]/humanoid["MaxHealth"] < auto_loadout_disable_below_health then
-                    auto_loadout_call_later()
+                    auto_loadout_call_later("health below threshold")
                     return
                 end
             end
@@ -27422,6 +27474,11 @@ local backtrack_data = {}
                     purchase[#purchase+1] = weapon
                 end
             end
+
+            if #purchase == 0 then
+                return
+            end
+
 
             for i = 1, #purchase do
                 local gun = purchase[i]
@@ -27479,12 +27536,15 @@ local backtrack_data = {}
                             purchase_item(gun.." ammo", flags["auto_loadout_ammo"])
                         end
                         repeat wait(0.05) until not purchasing or old_hrp ~= local_parts["HumanoidRootPart"] or not flags["auto_loadout"]
+                    else
                     end
+                else
                 end
             end
         end)
 
         create_connection(menu_references["auto_loadout"]["on_toggle_change"], function(value)
+
             if auto_loadout_connection then
                 auto_loadout_connection:Disconnect()
                 auto_loadout_connection = nil
@@ -27528,6 +27588,14 @@ local backtrack_data = {}
 
             -- The health only has a say while it is the picked reason.
             menu_references["auto_loadout_health"]:set_visible(auto_loadout_disable_below_health ~= nil)
+
+            local reasons = {}
+            if auto_loadout_disable_forcefield then
+                reasons[#reasons+1] = "forcefield"
+            end
+            if auto_loadout_disable_below_health then
+                reasons[#reasons+1] = "health < " .. tostring(math.floor(auto_loadout_disable_below_health*100+0.5)) .. "%"
+            end
         end
 
         create_connection(menu_references["auto_loadout_disable_when"]["on_dropdown_change"], set_auto_loadout_disable_when)
@@ -28300,9 +28368,11 @@ local backtrack_data = {}
         -- same table: auto equip holds what auto fire shoots.
         refresh_auto_equip_gun_names()
 
+
         local fake_local_guns = {}
         local auto_equip_unequip_when_when_no_target = true
         local auto_equip_unequip_when_when_no_target_connection = nil
+        juju_runtime_state.auto_equip_status = nil
 
         local auto_equip_connection_1 = nil
         local auto_equip_connection_2 = nil
@@ -28312,7 +28382,23 @@ local backtrack_data = {}
 
         local do_auto_equip = LPH_JIT_MAX(function(dt, hrp)
             local backpack = local_player["Backpack"]
-            if backpack and not purchasing and hrp and (not auto_equip_unequip_when_when_no_target or ragebot_target ~= nil) then
+            local blocked = nil
+
+            if not backpack then
+                blocked = "no backpack"
+            elseif purchasing then
+                blocked = "purchase in progress"
+            elseif not hrp then
+                blocked = "no character"
+            elseif auto_equip_unequip_when_when_no_target and ragebot_target == nil then
+                blocked = "waiting for a target (unequip when: no target)"
+            end
+
+            if blocked ~= juju_runtime_state.auto_equip_status then
+                juju_runtime_state.auto_equip_status = blocked
+            end
+
+            if not blocked then
                 for name, gun in fake_local_guns do
                     -- A set, not a scan of the list: this runs every frame for
                     -- every tool in the backpack.
@@ -28349,11 +28435,17 @@ local backtrack_data = {}
         local add_tool = function(gun)
             if gun then
                 fake_local_guns[gun["Name"]] = gun
+                if auto_equip_gun_set[gun["Name"]] then
+                end
             end
         end
 
         local remove_tool = function(gun)
-            fake_local_guns[gun["Name"]] = nil
+            if gun then
+                fake_local_guns[gun["Name"]] = nil
+                if auto_equip_gun_set[gun["Name"]] then
+                end
+            end
         end
 
         local refresh_backpack_connections = function()
@@ -28380,6 +28472,7 @@ local backtrack_data = {}
 
         create_connection(menu_references["auto_equip"]["on_toggle_change"], function(value)
             fake_local_guns = {}
+            juju_runtime_state.auto_equip_status = nil
 
             if auto_equip_connection_1 then
                 auto_equip_connection_1:Disconnect()
@@ -28410,6 +28503,7 @@ local backtrack_data = {}
                 end
             end
 
+
             if value then
                 heartbeat[#heartbeat+1] = do_auto_equip
                 -- Reparenting only, no wait() inside: this ran as a new coroutine
@@ -28439,6 +28533,7 @@ local backtrack_data = {}
                     auto_equip_unequip_when_when_no_target = true
                 end
             end
+
 
             if auto_equip_unequip_when_when_no_target and flags["auto_equip"] then
                 auto_equip_unequip_when_when_no_target_connection = create_connection(signals["on_ragebot_target_changed"], do_unequip)
