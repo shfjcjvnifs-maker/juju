@@ -24516,30 +24516,16 @@ local backtrack_data = {}
                 is_defensive = false
                 return
             elseif torso then
-                -- Read from the setting every time: the slider owns it, and a
-                -- value loaded with a config is the slider's.
-                local sample_now = clock()
-
-                if sample_now - last_refresh > (flags["resolver_rate"] or 0.037) then
+                local now = clock()
+                local sample_dt = now - last_refresh
+                if sample_dt > (flags["resolver_rate"] or 0.037) then
                     local torso_position = torso["Position"]
-
-                    if target_last_position then
-                        local delta = sample_now - last_refresh
+                    if target_last_position and sample_dt > 1e-4 then
                         local distance = (torso_position - target_last_position)
-
-                        -- A respawn, a teleport or a fling is a jump, not a
-                        -- velocity the shot can lead: one frame of it aims metres
-                        -- off the body. No lead is taken from it; the next samples
-                        -- settle on wherever the target actually is.
-                        if delta > 0.001 and distance["Magnitude"] / delta < 250 then
-                            target_velocity = distance / delta
-                        else
-                            target_velocity = vector3_zero
-                        end
+                        target_velocity = distance / sample_dt
                     end
-
                     target_last_position = torso_position
-                    last_refresh = sample_now
+                    last_refresh = now
                 end
             end
 
@@ -25379,7 +25365,7 @@ local backtrack_data = {}
         local follow_target_stop_if_reloading = true
         local cframe_angles = CFrame["Angles"]
 
-        local follow_target_style = "random spam"
+        local follow_target_style = flags["follow_target_dropdown"] and flags["follow_target_dropdown"][1] or "random"
         local follow_target_avoid_last_tick = clock()
         local distance = flags["follow_target_distance"]
         local speed = 75
@@ -25452,11 +25438,12 @@ local backtrack_data = {}
                 return
             end
 
-            -- Every style orbits the point the target is heading for, not the
-            -- point it is standing on: the shared anchor applies the automatic
-            -- follow prediction. The ragebot's solved point is the fallback for
-            -- a target whose head and torso are missing.
-            local follow_position = ragebot_target and get_follow_target_anchor(ragebot_target) or ragebot_aim_position
+            -- Every style orbits the point the ragebot solved, the same point
+            -- the shot aims at: while the resolver is active this is the real
+            -- position behind a void-spamming target, so the shot origin stays
+            -- with the aim point instead of following the head into the void.
+            -- The head anchor remains the fallback for a frame without a solve.
+            local follow_position = ragebot_aim_position or (ragebot_target and get_follow_target_anchor(ragebot_target))
 
             if ragebot_target and ragebot_target[3] and ragebot_target[3]["Parent"] and hrp and ((not in_void and not stomping and not purchasing and (not juju_runtime_state.bait_flashing or juju_runtime_state.bait_following) and not juju_runtime_state.bait_waiting) or bypass) and follow_position and not ragebot_target[7] then
                 if stop_if_reloading and local_reloading then -- theres a reason for not using else ifs i think? i forget but im not risking it
