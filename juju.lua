@@ -8607,7 +8607,7 @@ local ragebot_silent_shot_time = 0
 -- and "exceeded limit 200" is that kick. Every sender spends from this one
 -- bucket before it writes a packet: auto fire's volley, rapid fire, the
 -- triggerbot and the automatic gun. The burst is sized so a full bucket plus
--- one second of refill stays under the game's ceiling (26 + 172 = 198), and
+-- one second of refill stays under the game's ceiling (8 + 190 = 198), and
 -- no combination of toggles or gun counts can add up past it.
 --
 -- The bucket lives in getgenv() instead of a local on purpose: this script is
@@ -8616,9 +8616,9 @@ local ragebot_silent_shot_time = 0
 -- The barrel resolver and the per-frame shot count live on the same table for
 -- the same reason.
 getgenv()["juju_shoot_rate"] = {
-    limit = 172,
-    burst = 26,
-    tokens = 26,
+    limit = 190,
+    burst = 8,
+    tokens = 8,
     tick = 0,
     barrel_bias = Vector3.new(0, 3, 0),
     clip_params = RaycastParams.new(),
@@ -8662,11 +8662,12 @@ getgenv()["juju_shoot_rate"]["reserve_many"] = function(count)
 end
 
 -- How many packets one trigger pull may send this frame, across all of its
--- guns. With a fire cooldown every gun fires once. With no cooldown each gun
--- may fire 3; while rapid fire boosts the pull it drains the whole bucket in
--- one frame so the volley lands together. Never less than one per gun, so the
+-- guns. With a fire cooldown every gun fires once. With no cooldown the pull
+-- may spend every token the bucket holds: the bucket (190/s refill plus an
+-- 8-packet burst) is the only ceiling, so a low frame rate can no longer pin
+-- the volley to the old 3-per-gun cap. Never less than one per gun, so the
 -- caller's round robin gives every gun its first shot before any gets a second.
-getgenv()["juju_shoot_rate"]["shots"] = function(cooldown, boost, guns)
+getgenv()["juju_shoot_rate"]["shots"] = function(cooldown, _boost, guns)
     local budget = getgenv()["juju_shoot_rate"]
     local gun_count = math["max"](1, guns or 1)
 
@@ -8674,9 +8675,7 @@ getgenv()["juju_shoot_rate"]["shots"] = function(cooldown, boost, guns)
         return gun_count
     end
 
-    local pull_max = boost and budget.burst or gun_count * 3
-
-    return math["max"](gun_count, math["min"](pull_max, math["floor"](budget.refill())))
+    return math["max"](gun_count, math["min"](budget.burst, math["floor"](budget.refill())))
 end
 
 -- The point the packet leaves from: the gun's handle when it sits within 6
@@ -24222,36 +24221,11 @@ local backtrack_data = {}
 
     local prediction = 0
 
-    -- The lead applied to a solved hitbox. The slider owns the value: 0 is
-    -- auto (half a round trip), 2000 is disabled, and every other value is
-    -- read as seconds. Shared by the frame solve and the packet-time solve so
-    -- the lead time cannot disagree.
-    local get_predicted_aim_position = LPH_NO_VIRTUALIZE(function(target, hitbox, refresh_velocity)
-        local velocity = target_velocity
-        local velocity_valid = velocity and velocity["Magnitude"] > 0.1
-
-        -- The body's own assembly velocity is only read when it can change the
-        -- answer: at packet time, or while the resolver has no usable sample.
-        -- A frame solve with a live resolver sample skips the part walk.
-        if refresh_velocity or not velocity_valid then
-            local parts = target and target[4]
-            local root = parts and (parts["HumanoidRootPart"] or parts["UpperTorso"] or parts["Head"])
-            local assembly_velocity = root and (root["AssemblyLinearVelocity"] or root["Velocity"])
-            local assembly_valid = assembly_velocity and assembly_velocity["Magnitude"] > 0.1 and assembly_velocity["Magnitude"] < 250
-
-            -- At packet time the resolver's sample can be a frame old; the body
-            -- is read live, so a direction change during the shot delay is
-            -- followed instead of leading along the old heading.
-            if assembly_valid then
-                if refresh_velocity and velocity_valid then
-                    velocity = velocity:Lerp(assembly_velocity, 0.5)
-                else
-                    velocity = assembly_velocity
-                end
-            end
-        end
-
-        return hitbox["Position"] + (velocity or vector3_zero) * 0
+    -- The aim point is the live hitbox position. Prediction is deliberately
+    -- not applied: the server does not move the victim for a client's lead, so
+    -- a predicted point is a point the packet names and the server never sees.
+    local get_predicted_aim_position = LPH_NO_VIRTUALIZE(function(target, hitbox)
+        return hitbox["Position"]
     end)
 
     local last_auto = clock()
@@ -24320,7 +24294,13 @@ local backtrack_data = {}
     params["FilterType"] = Enum["RaycastFilterType"]["Exclude"]
     params["FilterDescendantsInstances"] = {}
 
-    local do_ragebot = LPH_JIT_MAX(function(dt, hrp)
+    local do_ragebot
+    do_ragebot = LPH_JIT_MAX(function(dt, hrp)
+        -- With no shot delay the whole solve and volley finish in this frame,
+        -- so run it on the frame thread instead of paying for a new coroutine
+        -- every frame. A configured delay yields, so that path stays spawned.
+        heartbeat_inline[do_ragebot] = (flags["shot_delay"] or 0) <= 0
+
         local target = ragebot_target
         local tick = clock()
 
@@ -24548,22 +24528,27 @@ local backtrack_data = {}
 
                 local current_time = clock()
 
-                local positions_to_remove = {}
-                for position, data in defensive_positions do
-                    local time_delta = current_time - data["last_update_time"]
-                    if time_delta > 0 then
-                        local rate = flags["void_spam_resolver_forget_rate"]/20
-                        data["weight"]-=((position - hitbox_position)["magnitude"] > 200 and time_delta*(rate*2.5) or time_delta*rate)
-                        data["last_update_time"] = current_time
+                -- Decay only matters while the resolver holds samples. Leaving
+                -- it out of the frame when the toggle is off saves the walk and
+                -- the removal table on the common path.
+                if flags["auto_fire_defensive"] then
+                    local positions_to_remove = {}
+                    for position, data in defensive_positions do
+                        local time_delta = current_time - data["last_update_time"]
+                        if time_delta > 0 then
+                            local rate = flags["void_spam_resolver_forget_rate"]/20
+                            data["weight"]-=((position - hitbox_position)["magnitude"] > 200 and time_delta*(rate*2.5) or time_delta*rate)
+                            data["last_update_time"] = current_time
+                        end
+
+                        if data["weight"] < 0.1 then
+                            positions_to_remove[#positions_to_remove+1] = position
+                        end
                     end
 
-                    if data["weight"] < 0.1 then
-                        positions_to_remove[#positions_to_remove+1] = position
+                    for _, position in positions_to_remove do
+                        defensive_positions[position] = nil
                     end
-                end
-
-                for _, position in positions_to_remove do
-                    defensive_positions[position] = nil
                 end
 
                 local old_time = clock()
@@ -24654,10 +24639,6 @@ local backtrack_data = {}
                 juju_runtime_state.ragebot_aim_velocity = target_velocity
                 juju_runtime_state.ragebot_aim_defensive = did_defensive
 
-                -- Cache velocity and hitbox for consistent fire cycle (pre-delay snapshot)
-                local fire_cycle_velocity = target_velocity
-                local fire_cycle_hitbox = hitbox
-
                 -- No distance gate. The trigger is pulled at any range; the shot
                 -- is what reaches or does not, and the manipulation can move the
                 -- origin onto the target from anywhere. The baiting half of the
@@ -24665,7 +24646,6 @@ local backtrack_data = {}
                 -- there: shots belong to the baited frame, from the bait point.
                 if local_gun and (((not local_reloading or auto_fire_always_fire) and not target[18] and not target[7] and not spawn_guard["check"](target) and not grabbing_constraint and not juju_runtime_state.bait_waiting) and (flags["auto_fire"] and (auto_fire_always_fire or (((server_position-ragebot_aim_position)["Magnitude"] > 0) or flags["follow_target"] or did_defensive)) and old_time-last_fire > fire_cooldown)) then
                     local delay = flags["shot_delay"]
-                    local fire_character = target[3]
 
                     -- The bait flash owns the origin while it is out: the
                     -- packet names its own start point, so a shot pulled
@@ -24674,68 +24654,78 @@ local backtrack_data = {}
                     -- can end while the packet waits.
                     local bait_origin = juju_runtime_state.bait_flashing and juju_runtime_state.bait_shot_position or nil
 
+                    local fire_hitbox = hitbox
+                    -- False unless the delayed path reads it live: with no
+                    -- delay the forcefield checked by the gate above is still
+                    -- the one at the packet.
+                    local fire_forcefield = false
+
+                    -- With no delay nothing can change between the gate above
+                    -- and the packet: the frame has not yielded, so the target,
+                    -- part and forcefield it was solved against are still the
+                    -- same ones. The packet-time re-check and the live-part
+                    -- walk are paid for only by the delayed shot that yields.
                     if delay > 0 then
                         wait(delay/1000)
-                    end
 
-                    -- The delay yields frames, so every gate that allowed the
-                    -- shot is read again here. A target that died, was knocked,
-                    -- grabbed or protected during the wait is no longer a shot
-                    -- the trigger would have allowed, and the cooldown check
-                    -- keeps two overlapping solves from firing one shot twice.
-                    local grabbed_now = target[4] and target[4]["GRABBING_CONSTRAINT"]
-                    -- Read live at the packet: the cache exists to spare the
-                    -- per-frame scans, not to let a shot leave on a stale miss.
-                    local fire_forcefield = spawn_guard["check"](target, true)
+                        -- The delay yields frames, so every gate that allowed the
+                        -- shot is read again here. A target that died, was knocked,
+                        -- grabbed or protected during the wait is no longer a shot
+                        -- the trigger would have allowed, and the cooldown check
+                        -- keeps two overlapping solves from firing one shot twice.
+                        local fire_character = target[3]
+                        local grabbed_now = target[4] and target[4]["GRABBING_CONSTRAINT"]
+                        -- Read live at the packet: the cache exists to spare the
+                        -- per-frame scans, not to let a shot leave on a stale miss.
+                        fire_forcefield = spawn_guard["check"](target, true)
 
-                    if not flags["ragebot"]
-                        or not flags["auto_fire"]
-                        or not local_gun
-                        or clock() - last_fire <= fire_cooldown then
-                        is_defensive = did_defensive
-                        return
-                    end
+                        if not flags["ragebot"]
+                            or not flags["auto_fire"]
+                            or not local_gun
+                            or clock() - last_fire <= fire_cooldown then
+                            is_defensive = did_defensive
+                            return
+                        end
 
-                    if ragebot_target ~= target
-                        or target[3] ~= fire_character
-                        or not fire_character
-                        or not fire_character["Parent"]
-                        or target[7]
-                        or target[18]
-                        or grabbed_now
-                        or fire_forcefield
-                        or (local_reloading and not auto_fire_always_fire) then
-                        is_defensive = did_defensive
-                        return
-                    end
+                        if ragebot_target ~= target
+                            or target[3] ~= fire_character
+                            or not fire_character
+                            or not fire_character["Parent"]
+                            or target[7]
+                            or target[18]
+                            or grabbed_now
+                            or fire_forcefield
+                            or (local_reloading and not auto_fire_always_fire) then
+                            is_defensive = did_defensive
+                            return
+                        end
 
-                    -- The part is read from the frame that solved the shot. If
-                    -- it is gone by the time the packet leaves (a respawn, a
-                    -- removed limb), the live part for the same hitbox is taken
-                    -- instead. The packet-time solve below must use that live
-                    -- part, not the destroyed one.
-                    local fire_hitbox = hitbox
+                        -- The part is read from the frame that solved the shot. If
+                        -- it is gone by the time the packet leaves (a respawn, a
+                        -- removed limb), the live part for the same hitbox is taken
+                        -- instead. The packet-time solve below must use that live
+                        -- part, not the destroyed one.
+                        if not fire_hitbox or not fire_hitbox["Parent"] then
+                            local live_parts = target[4]
+                            local aimed_name = ragebot_aim_part and ragebot_aim_part["Name"]
 
-                    if not fire_hitbox or not fire_hitbox["Parent"] then
-                        local live_parts = target[4]
-                        local aimed_name = ragebot_aim_part and ragebot_aim_part["Name"]
+                            fire_hitbox = live_parts and ((aimed_name and live_parts[aimed_name]) or live_parts[resolve_ragebot_hitbox_part(live_parts)] or live_parts["HumanoidRootPart"])
+                        end
 
-                        fire_hitbox = live_parts and ((aimed_name and live_parts[aimed_name]) or live_parts[resolve_ragebot_hitbox_part(live_parts)] or live_parts["HumanoidRootPart"])
-                    end
+                        if not fire_hitbox or not fire_hitbox["Parent"] then
+                            is_defensive = did_defensive
+                            return
+                        end
 
-                    if not fire_hitbox or not fire_hitbox["Parent"] then
-                        is_defensive = did_defensive
-                        return
-                    end
-
-                    -- The delay yields frames. A plain shot is solved again
-                    -- from where the limb is now, with the muzzle read after
-                    -- the wait; the point solved before it describes a frame
-                    -- the target has already left. A backtrack, defensive,
-                    -- forced or manipulated point is a deliberate other frame
-                    -- and keeps what was solved.
-                    if delay > 0 and not did_defensive and not flags["auto_fire_at_backtrack"] and not ragebot_manipulation and not juju_runtime_state.ragebot_force_position and not did_custom_aim and ragebot_aim_position then
-                        ragebot_aim_position = get_predicted_aim_position(target, fire_hitbox, true)
+                        -- A plain shot is solved again from where the limb is
+                        -- now, with the muzzle read after the wait; the point
+                        -- solved before it describes a frame the target has
+                        -- already left. A backtrack, defensive, forced or
+                        -- manipulated point is a deliberate other frame and
+                        -- keeps what was solved.
+                        if not did_defensive and not flags["auto_fire_at_backtrack"] and not ragebot_manipulation and not juju_runtime_state.ragebot_force_position and not did_custom_aim and ragebot_aim_position then
+                            ragebot_aim_position = get_predicted_aim_position(target, fire_hitbox)
+                        end
                     end
 
                     if local_gun then
@@ -24826,12 +24816,12 @@ local backtrack_data = {}
 
                         -- One trigger pull is one volley. The cooldown is
                         -- stamped once for the pull and the beam is drawn once
-                        -- per gun. With no fire cooldown each gun sends up to 3
-                        -- packets this frame, and while rapid fire is on the
-                        -- pull drains the whole shared bucket (26) at once,
-                        -- split across every gun. With a cooldown each gun sends
-                        -- one. The bucket is the only ceiling: once it is dry
-                        -- the volley ends and the next frame tries again.
+                        -- per gun. With no fire cooldown the pull may spend the
+                        -- whole shared bucket, so the bucket's refill rate is
+                        -- the only ceiling; a frame rate below that rate no
+                        -- longer pins the volley to 3 packets per gun. With a
+                        -- cooldown each gun sends one. The bucket is dry before
+                        -- the next frame's pull needs it.
                         --
                         -- Every gun aims at the same point. Its origin is its
                         -- own barrel point unless the shot names one.
@@ -25134,6 +25124,9 @@ local backtrack_data = {}
             if value then
                 update_targets()
 
+                -- The per-frame function keeps this in step with the shot
+                -- delay; set it here too so the very first frame is inline.
+                heartbeat_inline[do_ragebot] = (flags["shot_delay"] or 0) <= 0
                 heartbeat[#heartbeat+1] = do_ragebot
 
                 if fov_circle then
@@ -25376,9 +25369,9 @@ local backtrack_data = {}
         -- keeps showing the user's own follow target settings, and fake position
         -- turning off drops straight back to them.
         local fake_position_follow_style = "strafe"
-        local fake_position_follow_distance = 48
+        local fake_position_follow_distance = 2
         local fake_position_follow_speed = 1
-        local fake_position_follow_height = vector3_zero
+        local fake_position_follow_height = vector3_new(0, 100, 0)
         local genv = getgenv()
 
         local function do_void_while_waiting(hrp)
@@ -27818,11 +27811,12 @@ local backtrack_data = {}
 
     -- >> ( bait )
 
-    -- Standalone bait, split out of void hide. The flash core is the old
-    -- da hood (1).lua bait: a point in a box around the origin. Since then the
-    -- cycle has three named phases - baiting (body in the void for `bait
-    -- time`, no shot), baited (body flashed onto the point, shots leave from
-    -- it) and following (follow target owns the body for `cooldown`).
+    -- Standalone bait, split out from void hide. The old flash core took a
+    -- point in a box around the world origin; the picker now rolls around the
+    -- live root, drops the point onto the floor and keeps one the target can
+    -- see. The cycle still has three named phases - baiting (body in the void
+    -- for `bait time`, no shot), baited (body flashed onto the point, shots
+    -- leave from it) and following (follow target owns the body for `cooldown`).
     do
         local bait_position = nil
         local last_bait = clock()
@@ -27833,8 +27827,8 @@ local backtrack_data = {}
         local rad = math["rad"]
 
         -- The ragebot writes "waiting_protection" into getgenv()["juju"] at
-        -- 10 Hz. The table is created near the top of the script and never
-        -- replaced, so one lookup here is enough.
+        -- 10 Hz. It is read live below because the API table is replaced at
+        -- the end of loading, so a cached lookup stops seeing that flag.
         local juju_env = getgenv()["juju"]
 
         -- The single answer both writers read. It has to name every pause
@@ -27847,7 +27841,8 @@ local backtrack_data = {}
                 return false
             end
 
-            local waiting_forcefield = juju_env and juju_env["waiting_protection"] or false
+            local waiting_env = getgenv()["juju"] or juju_env
+            local waiting_forcefield = waiting_env and waiting_env["waiting_protection"] or false
 
             return not (purchasing or local_reloading or stomping or waiting_forcefield)
         end
@@ -27863,6 +27858,13 @@ local backtrack_data = {}
         create_connection(menu_references["bait_time"]["on_slider_change"], function(value)
             bait_time = value
         end)
+
+        -- Raycast settings for the bait point picker: the local body and the
+        -- target are excluded from the sight check, water does not block it.
+        juju_runtime_state.bait_params = RaycastParams["new"]()
+        juju_runtime_state.bait_params["FilterType"] = Enum["RaycastFilterType"]["Exclude"]
+        juju_runtime_state.bait_params["IgnoreWater"] = true
+        juju_runtime_state.bait_target = nil
 
         -- The cycle is fixed: baiting -> baited -> baited(following) -> following.
         -- baiting          the body is held out in the void for `bait time`, no
@@ -27892,10 +27894,12 @@ local backtrack_data = {}
             -- armed; follow target only stands off while bait owns the body,
             -- so it drives the body through the following phase.
             if not bait_owns_body(hrp) then
+                juju_runtime_state.bait_target = nil
                 return
             end
 
             local tick = clock()
+            local target = ragebot_target
 
             -- The flash is the shot window, so it is never shorter than a
             -- readable tenth: "bait time" below 0.1s would flash and clear
@@ -27906,16 +27910,61 @@ local backtrack_data = {}
             -- this frame. Without the toggle, a live target, a held gun and a
             -- finished reload there is nothing to follow, so the window is
             -- skipped instead of naming a phase that is not happening.
-            local follow_tail = (juju_runtime_state.follow_target_active and ragebot_target and not ragebot_target[7] and not ragebot_target[18] and local_gun and not local_reloading) and 0.1 or 0
+            local follow_tail = (juju_runtime_state.follow_target_active and target and not target[7] and not target[18] and local_gun and not local_reloading) and 0.1 or 0
             local following_end = bait_time + baited_time + follow_tail + bait_cooldown
             local difference = tick - last_bait
 
-            -- A new cycle rolls the point up front. The body spends the hold
-            -- away from it, then appears on it for the flash.
-            if not bait_position or difference >= following_end then
+            -- A new cycle - or a new target - rolls the point up front. The
+            -- body spends the hold away from it, then appears on it for the
+            -- flash. The point is measured from the live root, dropped onto the
+            -- floor under it and checked against the target's line of sight, so
+            -- it stays near the fight instead of landing underground or behind
+            -- a wall where no one can see the bait.
+            if not bait_position or difference >= following_end or juju_runtime_state.bait_target ~= target then
                 last_bait = tick
                 difference = 0
-                bait_position = cframe_new(vector3_new(math_random(-bait_distance, bait_distance), math_random(-200, 200), math_random(-bait_distance, bait_distance)))
+                juju_runtime_state.bait_target = target
+
+                local anchor = hrp["Position"]
+                local target_parts = target[4]
+                local look_part = target_parts and (target_parts["Head"] or target_parts["UpperTorso"] or target_parts["HumanoidRootPart"])
+                local look_at = look_part and look_part["Position"] or nil
+                local params = juju_runtime_state.bait_params
+                params["FilterDescendantsInstances"] = {hrp["Parent"], target[3]}
+
+                local chosen = nil
+                local fallback = nil
+                local toward = look_at and (look_at - anchor) or nil
+                local toward_angle = toward and math["atan2"](toward["Z"], toward["X"]) or 0
+
+                for attempt = 1, 12 do
+                    -- The first half leans toward the target so the flash lands
+                    -- in their view; the rest cover the full circle.
+                    local angle = attempt <= 6 and toward_angle + (math_random() - 0.5) * pi or math_random() * pi * 2
+                    local radius = bait_distance * (0.35 + 0.65 * sqrt(math_random()))
+                    local x = anchor["X"] + cos(angle) * radius
+                    local z = anchor["Z"] + sin(angle) * radius
+                    local floor = workspace["Raycast"](workspace, vector3_new(x, anchor["Y"] + 300, z), vector3_new(0, -600, 0), params)
+                    local y = floor and floor["Position"]["Y"] + 3 or anchor["Y"] + math_random(0, 60)
+                    local position = vector3_new(x, y, z)
+                    local bait_cframe = look_at and cframe_new(position, look_at) or cframe_new(position)
+
+                    fallback = bait_cframe
+
+                    if look_at then
+                        local ray = position - look_at
+
+                        if ray["Magnitude"] > 1 and not workspace["Raycast"](workspace, look_at, ray, params) then
+                            chosen = bait_cframe
+                            break
+                        end
+                    else
+                        chosen = bait_cframe
+                        break
+                    end
+                end
+
+                bait_position = chosen or fallback or cframe_new(anchor + vector3_new(0, 100, 0))
             end
 
             -- baiting: body gone for `bait time`. This is the half that sets
@@ -27945,6 +27994,7 @@ local backtrack_data = {}
 
                 local old_cframe = hrp["CFrame"]
                 local old_velocity = hrp["Velocity"]
+                hrp["Velocity"] = vector3_zero
                 hrp["CFrame"] = bait_position
                 render_stepped_wait(render_stepped)
                 hrp["CFrame"] = old_cframe
@@ -27979,6 +28029,7 @@ local backtrack_data = {}
             if value then
                 last_bait = clock()
                 bait_position = nil
+                juju_runtime_state.bait_target = nil
                 anti_aim_priority[#anti_aim_priority+1] = do_bait
             else
                 juju_runtime_state.bait_flashing = false
@@ -27986,6 +28037,7 @@ local backtrack_data = {}
                 juju_runtime_state.bait_following = false
                 juju_runtime_state.bait_state_text = nil
                 juju_runtime_state.bait_shot_position = nil
+                juju_runtime_state.bait_target = nil
                 in_void = false
             end
         end)
