@@ -8766,6 +8766,11 @@ juju_runtime_state.ragebot_aim_velocity = nil
 juju_runtime_state.ragebot_aim_defensive = false
 juju_runtime_state.local_knocked = false
 juju_runtime_state.ragebot_force_position = nil
+-- Resolver phase for the center panel: "idle", "sampling N, trust X/Y" or
+-- "resolved N, trust X/Y" (highest cluster weight against the resolve threshold).
+juju_runtime_state.resolver_status = "idle"
+juju_runtime_state.resolver_samples = 0
+juju_runtime_state.resolver_resolved = false
 local in_void = false
 -- Set by the bait loop each frame it runs: "baiting(x.xs)" while the body is
 -- hidden for the next bait, "baited" while the flash holds the point, nil in
@@ -8913,6 +8918,27 @@ unload_lists[#unload_lists+1] = anti_aim_priority
 
 -- > ( cheat functions )
 
+juju_runtime_state.drawing_indices = setmetatable({}, {["__mode"] = "k"})
+
+juju_runtime_state.release_drawing = LPH_NO_VIRTUALIZE(function(drawing)
+    local indices = juju_runtime_state.drawing_indices
+    local index = drawing and indices[drawing]
+
+    if not index then
+        return
+    end
+
+    local last = #unload_drawings
+    local moved = unload_drawings[last]
+
+    unload_drawings[index] = moved
+    if moved then
+        indices[moved] = index
+    end
+    unload_drawings[last] = nil
+    indices[drawing] = nil
+end)
+
 local create_real_drawing = LPH_NO_VIRTUALIZE(function(class, properties)
     local object = real_drawing["new"](class)
 
@@ -8921,6 +8947,7 @@ local create_real_drawing = LPH_NO_VIRTUALIZE(function(class, properties)
     end
 
     unload_drawings[#unload_drawings+1] = object
+    juju_runtime_state.drawing_indices[object] = #unload_drawings
 
     return object
 end)
@@ -8933,6 +8960,7 @@ local create_fake_drawing = LPH_NO_VIRTUALIZE(function(class, properties)
     end
 
     unload_drawings[#unload_drawings+1] = object
+    juju_runtime_state.drawing_indices[object] = #unload_drawings
 
     return object
 end)
@@ -12693,6 +12721,15 @@ do
         players:remove_item(player["Name"])
 
         local data = player_data[player]
+
+        if not data then
+            return
+        end
+
+        if juju_runtime_state.clear_esp_player then
+            juju_runtime_state.clear_esp_player(data)
+        end
+
         local drawings = data[5]
         data[3] = nil
 
@@ -13893,43 +13930,110 @@ end
 
 -- >> ( follow prediction )
 
--- The point a followed target is drawn around, led by the automatic follow
--- prediction. The head is what the target is recognised by and the part "view
--- target" locks the camera to; a missing head walks down the torso to the root
--- so the anchor stays on the body. A missing or implausible velocity leaves the
--- live point untouched.
-local get_follow_target_anchor = LPH_NO_VIRTUALIZE(function(target)
+-- The point a followed target is drawn around, led by automatic shift
+-- prediction. Movement has to cover the replicated target's lag plus the
+-- follow packet's own trip, so the lead scales with the round trip (ping in
+-- milliseconds over 500 seconds), capped at three quarters of a second so one
+-- bad reading cannot throw the point metres off the body; high ping keeps
+-- scaling instead of saturating at the old quarter-second cap. The prediction
+-- slider overrides the lead (0 auto, 2000 disabled, else seconds) and only
+-- applies to movement now, never to shots. Velocity comes from the ragebot's
+-- own sample while this is the selected target, else the body assembly; a jump
+-- or fling is discarded. The head is what the target is recognised by and the
+-- part "view target" locks the camera to; a missing head walks down the torso
+-- to the root so the anchor stays on the body. A missing or implausible
+-- velocity leaves the live point untouched. A base position lets follow target
+-- lead the resolver cluster the same way.
+local get_follow_target_anchor = LPH_NO_VIRTUALIZE(function(target, predict, base_position)
     local parts = target and target[4]
 
     if not parts then
         return nil
     end
 
-    local position = nil
-    local head = parts["Head"]
+    local position = base_position
 
-    if head then
-        position = head["Position"]
-    else
-        local upper_torso = parts["UpperTorso"]
+    if not position then
+        local head = parts["Head"]
 
-        if upper_torso then
-            position = upper_torso["Position"]
+        if head then
+            position = head["Position"]
         else
-            -- R6 has a single Torso; R15 has UpperTorso. Both are closer to
-            -- the body's centre than the root, which is the last fallback.
-            local torso_part = parts["Torso"]
+            local upper_torso = parts["UpperTorso"]
 
-            if torso_part then
-                position = torso_part["Position"]
+            if upper_torso then
+                position = upper_torso["Position"]
             else
-                local root = parts["HumanoidRootPart"]
-                position = root and root["Position"] or nil
+                -- R6 has a single Torso; R15 has UpperTorso. Both are closer
+                -- to the body's centre than the root, which is the last
+                -- fallback.
+                local torso_part = parts["Torso"]
+
+                if torso_part then
+                    position = torso_part["Position"]
+                else
+                    local root = parts["HumanoidRootPart"]
+                    position = root and root["Position"] or nil
+                end
             end
         end
     end
 
-    return position
+    if not position then
+        return nil
+    end
+
+    if predict == false then
+        return position
+    end
+
+    local prediction = (flags["prediction"] or 0) / 1000
+    local lead
+
+    if prediction <= 0 then
+        lead = clamp(local_ping / 500, 0, 0.75)
+    elseif prediction >= 2 then
+        lead = 0
+    else
+        lead = prediction
+    end
+
+    if lead <= 0 then
+        return position
+    end
+
+    local velocity = nil
+
+    if target == ragebot_target and juju_runtime_state.ragebot_aim_velocity then
+        local sampled = juju_runtime_state.ragebot_aim_velocity
+        local magnitude = sampled["Magnitude"]
+
+        if magnitude > 0.1 and magnitude < 250 then
+            velocity = sampled
+        end
+    end
+
+    if not velocity then
+        local root = parts["HumanoidRootPart"] or parts["UpperTorso"] or parts["Head"]
+
+        if root then
+            local assembly_velocity = root["AssemblyLinearVelocity"] or root["Velocity"]
+
+            if assembly_velocity then
+                local magnitude = assembly_velocity["Magnitude"]
+
+                if magnitude > 0.1 and magnitude < 250 then
+                    velocity = assembly_velocity
+                end
+            end
+        end
+    end
+
+    if not velocity then
+        return position
+    end
+
+    return position + velocity * lead
 end)
 
 -- >> ( game )
@@ -14178,6 +14282,10 @@ end)
         -- to read the drawing back.
         local center_panel_text = nil
         local do_center_panel = LPH_JIT_MAX(function(dt)
+            if not text or not text2 or not text3 or not heart or not shadow or not heart_overlay then
+                return
+            end
+
             local frame_tick = clock()
 
             if frame_tick - center_panel_waiting_tick > 0.1 then
@@ -14188,36 +14296,55 @@ end)
             -- The first state that matches is the one shown. Waiting for a
             -- forcefield comes first, because it explains why the ragebot is
             -- holding fire. Then the states that move the character: stomping,
-            -- then reloading, which holds the shot the same way. The void comes
-            -- before "following": a character held out in the void is not being
-            -- followed, whatever the follow toggle and the target say, and the
-            -- panel used to claim otherwise. Once void hide stands down for the
+            -- then reloading, which holds the shot the same way. Bait shows its
+            -- own state text. The void comes before "following": a character
+            -- held out in the void is not being followed, whatever the follow
+            -- toggle and the target say. Once void hide stands down for the
             -- follow target the character is back in the map, in_void is false,
-            -- and "following" is then the truth. The word comes from
+            -- and "following" is then the truth. The following detail names the
+            -- active style and, while the resolver is on, its phase and trust:
+            -- "following(strafe, resolver: resolved 5, trust 12.40/1.35)". The word comes from
             -- local_following, which the follow loop sets only on a frame it
-            -- actually moved the character, so a knocked target or its own
-            -- stop-if list cannot make the panel lie either. Then "manipulated":
-            -- shown only while a gun is held and the solved shot goes through a
-            -- wall - the origin was moved and the character itself has no line
-            -- to the hit point. A solved shot with nothing in the way, a target
-            -- the solver could not reach, and a shot with no gun to fire it all
-            -- show nothing. Buying and an active forcefield follow, "unsafe"
-            -- last.
-            local state = (flags["ragebot"] and center_panel_waiting_protection) and "waiting forcefield" or stomping and "stomping" or local_reloading and "reloading" or juju_runtime_state.bait_state_text or (in_void or in_void == nil) and "void" or local_following and "following" or flags["ragebot_manipulation"] and ragebot_manipulation and ragebot_manipulation["through_wall"] and local_gun and "manipulated" or purchasing and "purchasing" or local_parts["ForceField"] and "invulnerable" or "unsafe"
-            -- The bait countdown rewrites its text every tenth, so the flash
-            -- is keyed on the word, not the number: "baiting(0.9s)" and
-            -- "baiting(0.8s)" are the same state and must not re-flash.
-            local state_key = state
+            -- actually moved the character. Then "manipulated": shown only while
+            -- a gun is held and the solved shot goes through a wall as
+            -- "manipulated(through wall)". Buying names the item, an active
+            -- forcefield shows "invulnerable(void)" or "invulnerable(idle)",
+            -- and "unsafe(void)" or "unsafe(idle)" is last.
+            --
+            -- Every simple state carries its context in parentheses: "void"
+            -- while void hide is enabled and "idle" otherwise, so waiting
+            -- forcefield reads "waiting forcefield(void)" or
+            -- "waiting forcefield(idle)" and reloading reads
+            -- "reloading(void)" or "reloading(idle)". The void state itself
+            -- says "void(forced)" while a force-when pick owns the body and
+            -- "void(idle)" for a normal hide cycle.
+            local follow_detail = juju_runtime_state.follow_target_style_name
 
-            if string["sub"](state_key, 1, 7) == "baiting" then
-                state_key = "baiting"
+            if flags["auto_fire_defensive"] then
+                follow_detail ..= ", resolver: " .. (juju_runtime_state.resolver_status or "idle")
             end
+
+            local in_void_now = in_void or in_void == nil
+            local context_detail = flags["void_hide"] and "void" or "idle"
+            local purchase_detail = purchasing and purchasing[6] or "idle"
+
+            local state = (flags["ragebot"] and center_panel_waiting_protection) and ("waiting forcefield(" .. context_detail .. ")") or stomping and ("stomping(" .. context_detail .. ")") or local_reloading and ("reloading(" .. context_detail .. ")") or juju_runtime_state.bait_state_text or in_void_now and ("void(" .. (juju_runtime_state.void_hide_forcing and "forced" or "idle") .. ")") or local_following and ("following(" .. follow_detail .. ")") or flags["ragebot_manipulation"] and ragebot_manipulation and ragebot_manipulation["through_wall"] and local_gun and "manipulated(through wall)" or purchasing and ("purchasing(" .. purchase_detail .. ")") or local_parts["ForceField"] and ("invulnerable(" .. context_detail .. ")") or ("unsafe(" .. context_detail .. ")")
+            -- Detail inside the parentheses changes every frame (bait
+            -- progress, resolver phase), so the flash is keyed on the leading
+            -- word: "baiting(0.9s)" and "baiting(0.8s)", or "void(forced)" and
+            -- "void(idle)", are the same state and must not re-flash.
+            local state_key = string["match"](state, "^[%a ]+") or state
 
             if state_key ~= center_panel_state then
                 center_panel_state = state_key
                 tween(text3, {["Transparency"] = 0.35}, linear, out, 0.09)
-                if state ~= "void" then
-                    delay(0.07, tween, text3, {["Transparency"] = 0.7}, linear, out, 0.09)
+                if state_key ~= "void" then
+                    local state_drawing = text3
+                    delay(0.07, function()
+                        if text3 == state_drawing then
+                            tween(state_drawing, {["Transparency"] = 0.7}, linear, out, 0.09)
+                        end
+                    end)
                 end
             end
 
@@ -14243,6 +14370,9 @@ end)
                 heart["Position"] = new_position
                 tween(heart_overlay, {Size = vector2_new(24, 24), Transparency = 0, Position = heart_position - vector2_new(7, 7)}, linear, out, 0.5)
                 wait(0.08)
+                if not heart then
+                    return
+                end
                 tween(heart, {Size = vector2_new(9, 9)}, linear, out, 0.08)
                 if heart["Position"] == new_position then
                     heart["Position"] = heart_position
@@ -14252,31 +14382,37 @@ end)
 
         create_connection(menu_references["center_panel"]["on_toggle_change"], LPH_JIT_MAX(function(value)
             if text then
+                juju_runtime_state.release_drawing(text)
                 text:Destroy()
                 text = nil
             end
 
             if text2 then
+                juju_runtime_state.release_drawing(text2)
                 text2:Destroy()
                 text2 = nil
             end
 
             if text3 then
+                juju_runtime_state.release_drawing(text3)
                 text3:Destroy()
                 text3 = nil
             end
 
             if heart then
+                juju_runtime_state.release_drawing(heart)
                 heart:Destroy()
                 heart = nil
             end
 
             if shadow then
+                juju_runtime_state.release_drawing(shadow)
                 shadow:Destroy()
                 shadow = nil
             end
 
             if heart_overlay then
+                juju_runtime_state.release_drawing(heart_overlay)
                 heart_overlay:Destroy()
                 heart_overlay = nil
             end
@@ -14300,8 +14436,11 @@ end)
 
             last_beat = clock()
             -- text3 is rebuilt below with its own starting text, so the
-            -- mirrored copy is dropped and the first frame writes the state.
+            -- mirrored copies are dropped and the first frame writes the state.
             center_panel_text = nil
+            center_panel_state = nil
+            center_panel_waiting_tick = 0
+            center_panel_waiting_protection = false
 
             if value then
                 heartbeat[#heartbeat+1] = do_center_panel
@@ -14436,7 +14575,7 @@ end)
             local new_position = nil
             
             if flags["drawing_crosshair_follow_target"] and ragebot_target and ragebot_target[3] and ragebot_target[3]["Parent"] then
-                local anchor = get_follow_target_anchor(ragebot_target)
+                local anchor = get_follow_target_anchor(ragebot_target, false)
 
                 if anchor then
                     local pos, on_screen = world_to_viewport_point(camera, anchor)
@@ -14578,8 +14717,12 @@ end)
             end
 
             old_position = nil
+            last_drawn_x = nil
+            last_drawn_y = nil
+            rot = 0
 
             for i = 1, #lines do
+                juju_runtime_state.release_drawing(lines[i])
                 lines[i]:Destroy()
                 lines[i] = nil
             end
@@ -18265,6 +18408,45 @@ end
     -- > but do_esp needs to trigger a rebuild; it assigns this reference
     local create_esp_with_tween_ref = nil
 
+    local esp_fades = setmetatable({}, {["__mode"] = "k"})
+
+    local cancel_esp_fade = LPH_NO_VIRTUALIZE(function(data)
+        local fade = esp_fades[data]
+
+        if not fade then
+            return
+        end
+
+        esp_fades[data] = nil
+        fade[1] = false
+
+        local heartbeat_function = fade[2]
+
+        if heartbeat_function then
+            for i = 1, #heartbeat do
+                if heartbeat[i] == heartbeat_function then
+                    remove(heartbeat, i)
+                    break
+                end
+            end
+        end
+    end)
+
+    local clear_esp_cache = LPH_NO_VIRTUALIZE(function(data)
+        if not data then
+            return
+        end
+
+        data[20] = nil
+        data[30] = nil
+        data[31] = nil
+    end)
+
+    juju_runtime_state.clear_esp_player = LPH_NO_VIRTUALIZE(function(data)
+        cancel_esp_fade(data)
+        clear_esp_cache(data)
+    end)
+
     local do_esp = LPH_NO_VIRTUALIZE(function()
         for player, data in player_data do
             local parts = data[4]
@@ -18276,6 +18458,7 @@ end
                         drawing["Visible"] = false
                     end
                     data[6] = false
+                    clear_esp_cache(data)
                     local h = data[8]
                     if h and h["Enabled"] then h["Enabled"] = false end
                 end
@@ -18360,11 +18543,9 @@ end
                 local text_w = 0
 
                 if do_health_text then
-                    local health_text_drawing = drawings[7]
-
-                    if data[30] ~= health_text_drawing["Text"] then
-                        data[30] = health_text_drawing["Text"]
-                        data[31] = floor(health_text_drawing["TextBounds"]["X"])
+                    if data[30] == nil then
+                        data[31] = floor(drawings[7]["TextBounds"]["X"])
+                        data[30] = true
                     end
 
                     text_w = data[31] or 0
@@ -18490,6 +18671,7 @@ end
                     drawing["Visible"] = false
                 end
                 data[6] = false
+                clear_esp_cache(data)
                 local h = data[8]
                 if h and h["Enabled"] then h["Enabled"] = false end
             end
@@ -18500,24 +18682,8 @@ end
     -- fade while the first was still writing transparencies, and every live fade
     -- is a heartbeat closure running for 0.75 seconds. Starting a fade retires
     -- the previous one for that player.
-    local esp_fades = setmetatable({}, {["__mode"] = "k"})
-
     local tween_esp = LPH_NO_VIRTUALIZE(function(data, showing)
-        local old_fade = esp_fades[data]
-
-        if old_fade then
-            old_fade[1] = false
-
-            for i = 1, #heartbeat do
-                if heartbeat[i] == old_fade[2] then
-                    remove(heartbeat, i)
-                    break
-                end
-            end
-        end
-
-        local fade = {true, nil}
-        esp_fades[data] = fade
+        cancel_esp_fade(data)
 
         local status = data[1]
 
@@ -18547,6 +18713,9 @@ end
             end
             return
         end
+
+        local fade = {true, nil}
+        esp_fades[data] = fade
 
         local old_transparencies = {}
 
@@ -18596,6 +18765,10 @@ end
             end
 
             fade[1] = false
+
+            if esp_fades[data] == fade then
+                esp_fades[data] = nil
+            end
 
             local index = nil
             for i = 1, #heartbeat do
@@ -19406,7 +19579,13 @@ end
     heartbeat[#heartbeat+1] = visual_guard
 
     local update_health_text = LPH_NO_VIRTUALIZE(function(data, health)
-        data[5][7]["Text"] = (hide_health_text_if_full and health >= data[10] or false) and "" or tostring(health)
+        local health_text = data[5][7]
+        local text = (hide_health_text_if_full and health >= data[10] or false) and "" or tostring(health)
+
+        if health_text["Text"] ~= text then
+            health_text["Text"] = text
+            data[30] = nil
+        end
     end)
 
     local create_health_text = LPH_NO_VIRTUALIZE(function(data)
@@ -20067,12 +20246,454 @@ end
         end)
     end
 
+    -- >> ( mesh wireframe )
+
+    -- Real triangulated wireframe: the part's own mesh edges (or a triangulated
+    -- shell when the place blocks EditableMesh) drawn as WireframeHandleAdornment
+    -- lines, so it follows the rendered shape instead of a bounding box.
+    do
+        local records = setmetatable({}, {["__mode"] = "k"})
+        local geometry_cache = {}
+        local shell_edges = nil
+        local box_edges = nil
+        local sin = math["sin"]
+        local available = pcall(function()
+            local test = Instance["new"]("WireframeHandleAdornment")
+            test:Destroy()
+        end)
+        local asset_service = game:GetService("AssetService")
+
+        local function sp(value, power)
+            if value < 0 then
+                return -((-value) ^ power)
+            end
+            return value ^ power
+        end
+
+        local function build_shell()
+            if shell_edges then
+                return shell_edges
+            end
+
+            local edges = {}
+            local segments = 20
+            local rings = 10
+            local exponent = 0.62
+            local grid = {}
+
+            local function point(u, v)
+                local cu, su = cos(u), sin(u)
+                local cv, sv = cos(v), sin(v)
+                local radius = sp(cv, exponent)
+                return vector3_new(sp(cu, exponent) * radius * 0.5, sp(sv, exponent) * 0.5, sp(su, exponent) * radius * 0.5)
+            end
+
+            local function add(a, b)
+                edges[#edges + 1] = a
+                edges[#edges + 1] = b
+            end
+
+            for r = 1, rings - 1 do
+                local row = {}
+                local v = -pi / 2 + pi * r / rings
+                for s = 0, segments - 1 do
+                    row[s + 1] = point(2 * pi * s / segments, v)
+                end
+                grid[r] = row
+                for s = 0, segments - 1 do
+                    add(row[s + 1], row[(s + 1) % segments + 1])
+                end
+            end
+
+            local bottom = vector3_new(0, -0.5, 0)
+            local top = vector3_new(0, 0.5, 0)
+            for s = 0, segments - 1 do
+                add(bottom, grid[1][s + 1])
+                add(top, grid[rings - 1][s + 1])
+            end
+
+            for r = 1, rings - 2 do
+                local lower = grid[r]
+                local upper = grid[r + 1]
+                for s = 0, segments - 1 do
+                    local next_s = (s + 1) % segments + 1
+                    add(lower[s + 1], upper[s + 1])
+                    if (s + r) % 2 == 0 then
+                        add(lower[s + 1], upper[next_s])
+                    else
+                        add(lower[next_s], upper[s + 1])
+                    end
+                end
+            end
+
+            shell_edges = edges
+            return edges
+        end
+
+        local function build_box()
+            if box_edges then
+                return box_edges
+            end
+
+            local edges = {}
+            local cells = 5
+            local half = 0.5
+
+            local function add(a, b)
+                edges[#edges + 1] = a
+                edges[#edges + 1] = b
+            end
+
+            for axis = 1, 3 do
+                for _, sign in ipairs({-1, 1}) do
+                    local base = {}
+                    for i = 0, cells do
+                        local row = {}
+                        for j = 0, cells do
+                            local a = -half + i / cells
+                            local b = -half + j / cells
+                            local x, y, z
+                            if axis == 1 then
+                                x, y, z = sign * half, a, b
+                            elseif axis == 2 then
+                                x, y, z = a, sign * half, b
+                            else
+                                x, y, z = a, b, sign * half
+                            end
+                            row[j + 1] = vector3_new(x, y, z)
+                        end
+                        base[i + 1] = row
+                    end
+
+                    for i = 0, cells do
+                        for j = 0, cells do
+                            local p = base[i + 1][j + 1]
+                            if i < cells then
+                                add(p, base[i + 2][j + 1])
+                            end
+                            if j < cells then
+                                add(p, base[i + 1][j + 2])
+                            end
+                            if i < cells and j < cells then
+                                if (i + j) % 2 == 0 then
+                                    add(p, base[i + 2][j + 2])
+                                else
+                                    add(base[i + 2][j + 1], base[i + 1][j + 2])
+                                end
+                            end
+                        end
+                    end
+                end
+            end
+
+            box_edges = edges
+            return edges
+        end
+
+        local function extract_geometry(em, size)
+            local ok, result = pcall(function()
+                pcall(function()
+                    em:Triangulate()
+                end)
+
+                local positions = {}
+                for _, id in em:GetVertices() do
+                    positions[id] = em:GetPosition(id)
+                end
+
+                local lines = {}
+                local seen = {}
+
+                local function add_edge(a, b)
+                    if a == b then
+                        return
+                    end
+
+                    local row = seen[a]
+
+                    if not row then
+                        row = {}
+                        seen[a] = row
+                    end
+
+                    if row[b] then
+                        return
+                    end
+
+                    row[b] = true
+                    seen[b] = seen[b] or {}
+                    seen[b][a] = true
+
+                    local pa = positions[a]
+                    local pb = positions[b]
+
+                    if pa and pb then
+                        lines[#lines + 1] = pa / size
+                        lines[#lines + 1] = pb / size
+                    end
+                end
+
+                for _, face in em:GetFaces() do
+                    local ids = em:GetFaceVertices(face)
+
+                    if ids then
+                        local count = #ids
+                        for i = 1, count do
+                            add_edge(ids[i], ids[i % count + 1])
+                        end
+                        if count == 4 then
+                            add_edge(ids[1], ids[3])
+                        end
+                    end
+                end
+
+                return lines
+            end)
+
+            if ok and result and #result > 0 then
+                local edges = #result / 2
+
+                if edges > 4000 then
+                    local stride = math.ceil(edges / 4000)
+                    local sampled = {}
+
+                    for i = 1, edges, stride do
+                        sampled[#sampled + 1] = result[(i - 1) * 2 + 1]
+                        sampled[#sampled + 1] = result[(i - 1) * 2 + 2]
+                    end
+
+                    return sampled
+                end
+
+                return result
+            end
+
+            return nil
+        end
+
+        local function read_geometry(part)
+            local em = nil
+
+            pcall(function()
+                em = asset_service:CreateEditableMeshAsync(part["MeshContent"])
+            end)
+
+            if not em then
+                pcall(function()
+                    em = asset_service:CreateEditableMeshAsync(Content["fromUri"](part["MeshId"]))
+                end)
+            end
+
+            if not em then
+                return nil
+            end
+
+            local size = part["MeshSize"]
+            local lines = nil
+
+            if size and size["X"] ~= 0 and size["Y"] ~= 0 and size["Z"] ~= 0 then
+                lines = extract_geometry(em, size)
+            end
+
+            pcall(function()
+                em:Destroy()
+            end)
+
+            return lines
+        end
+
+        local function get_geometry(part)
+            local key = nil
+            if part["ClassName"] == "MeshPart" then
+                local mesh_id = part["MeshId"]
+                if mesh_id and mesh_id ~= "" then
+                    key = mesh_id
+                end
+            end
+
+            if key then
+                local cached = geometry_cache[key]
+                if cached ~= nil then
+                    return cached
+                end
+            end
+
+            local lines = nil
+
+            if key then
+                lines = read_geometry(part)
+            end
+
+            if not lines then
+                local parent = part["Parent"]
+                if parent and parent["ClassName"] == "Tool" then
+                    lines = build_box()
+                else
+                    lines = build_shell()
+                end
+            end
+
+            if key then
+                geometry_cache[key] = lines
+            end
+
+            return lines
+        end
+
+        local function render(part, record)
+            local lines = record.geometry
+
+            if not lines then
+                return
+            end
+
+            local adornment = record.adornment
+
+            if adornment and not adornment["Parent"] then
+                adornment = nil
+                record.adornment = nil
+                record.points = nil
+            end
+
+            if not adornment then
+                local ok, created = pcall(create_instance, "WireframeHandleAdornment", {
+                    ["Name"] = "\0",
+                    ["Adornee"] = part,
+                    ["AlwaysOnTop"] = true,
+                    ["Thickness"] = 1,
+                    ["Parent"] = part
+                })
+
+                if not ok then
+                    return
+                end
+
+                adornment = created
+                record.adornment = adornment
+            else
+                pcall(adornment.Clear, adornment)
+            end
+
+            adornment["Color3"] = record.color
+            adornment["Transparency"] = record.transparency
+            adornment["Thickness"] = 1
+
+            -- Reuse the scaled line buffer: only color and transparency changed,
+            -- so a colorpicker drag must not rebuild every Vector3 pair.
+            local size = part["Size"]
+            local points = record.points
+
+            if not points or record.size ~= size then
+                points = table.create(#lines)
+
+                for i = 1, #lines do
+                    points[i] = lines[i] * size
+                end
+
+                record.points = points
+                record.size = size
+            end
+
+            if not pcall(adornment.AddLines, adornment, points) then
+                pcall(adornment.Clear, adornment)
+            end
+        end
+
+        local function show(part, color, transparency)
+            if not available or not part then
+                return
+            end
+
+            local record = records[part]
+
+            if record then
+                local changed = record.color ~= color or record.transparency ~= transparency
+                record.color = color
+                record.transparency = transparency
+
+                if record.adornment then
+                    if changed then
+                        render(part, record)
+                    end
+                    return
+                end
+
+                if record.fetching then
+                    return
+                end
+            else
+                record = {
+                    ["color"] = color,
+                    ["transparency"] = transparency,
+                    ["adornment"] = nil,
+                    ["geometry"] = nil,
+                    ["points"] = nil,
+                    ["size"] = nil,
+                    ["fetching"] = true
+                }
+                records[part] = record
+            end
+
+            record.fetching = true
+            local lines = get_geometry(part)
+            record.fetching = false
+
+            if records[part] ~= record then
+                return
+            end
+
+            record.geometry = lines
+
+            if lines then
+                render(part, record)
+            end
+        end
+
+        local function clear_cache()
+            for key in geometry_cache do
+                geometry_cache[key] = nil
+            end
+        end
+
+        local function hide(part)
+            local record = records[part]
+
+            if not record then
+                return
+            end
+
+            records[part] = nil
+
+            local adornment = record.adornment
+
+            if adornment and adornment["Parent"] then
+                destroy(adornment)
+            end
+
+            if next(records) == nil then
+                clear_cache()
+            end
+        end
+
+        local function has(part)
+            return records[part] ~= nil
+        end
+
+        juju_runtime_state.mesh_wireframe = {
+            ["available"] = available,
+            ["show"] = show,
+            ["hide"] = hide,
+            ["has"] = has,
+            ["clear_cache"] = clear_cache
+        }
+    end
+
     -- >> ( local material )
 
     menu_references["character_highlight"] = menu_references["local_character_section"]:create_element({["name"] = "character highlight"}, {["toggle"] = {["flag"] = "character_highlight"}})
     menu_references["local_material"] = menu_references["local_character_section"]:create_element({["name"] = "character material"}, {["toggle"] = {["flag"] = "local_material"}})
         menu_references["local_settings"] = menu_references["local_material"]:create_settings()
-        menu_references["local_model_type"] = menu_references["local_settings"]:create_element({["name"] = "material"}, {["dropdown"] = {["flag"] = "local_material_value", ["options"] = {"forcefield", "neon"}, ["default"] = {"neon"}, ["requires_one"] = true}})
+        menu_references["local_model_type"] = menu_references["local_settings"]:create_element({["name"] = "material"}, {["dropdown"] = {["flag"] = "local_material_value", ["options"] = {"forcefield", "neon", "wireframe"}, ["default"] = {"neon"}, ["requires_one"] = true}})
         menu_references["local_model_color"] = menu_references["local_settings"]:create_element({["name"] = "color"}, {["colorpicker"] = {["color_flag"] = "local_material_color", ["transparency_flag"] = "local_material_transparency", ["default_color"] = color3_fromrgb(249, 217, 255), ["default_transparency"] = 0.2}})
 
     do
@@ -20081,6 +20702,35 @@ end
         local local_model_transparency = flags["local_material_transparency"]
         local local_material_color = flags["local_material_color"]
         local local_material_type = Enum["Material"]["Neon"]
+        local local_material_wireframe = false
+        local local_material_wireframe_parts = setmetatable({}, {["__mode"] = "k"})
+        local local_material_hidden = setmetatable({}, {["__mode"] = "k"})
+        local mesh_wireframe = juju_runtime_state.mesh_wireframe
+
+        local clear_local_material_wireframes = LPH_NO_VIRTUALIZE(function(restore_hidden)
+            for part in local_material_wireframe_parts do
+                mesh_wireframe.hide(part)
+                local_material_wireframe_parts[part] = nil
+            end
+
+            if restore_hidden then
+                for part, transparency in local_material_hidden do
+                    if part["Parent"] then
+                        part["Transparency"] = transparency
+                    end
+                    local_material_hidden[part] = nil
+                end
+            end
+        end)
+
+        local add_local_material_wireframe = LPH_NO_VIRTUALIZE(function(part)
+            if not mesh_wireframe.available then
+                return
+            end
+
+            local_material_wireframe_parts[part] = true
+            mesh_wireframe.show(part, local_material_color, local_model_transparency)
+        end)
 
         local apply_local_material = LPH_NO_VIRTUALIZE(function()
             if not local_player:HasAppearanceLoaded() then
@@ -20092,6 +20742,11 @@ end
             local floor_missing = render_settings ~= nil and highlight_needs_adornments()
             local body_material = floor_missing and local_material_type == forcefield and neon or local_material_type
             local head_material = floor_missing and neon or forcefield
+            local use_wireframe = local_material_wireframe and mesh_wireframe.available
+
+            if not use_wireframe then
+                clear_local_material_wireframes(true)
+            end
 
             if local_material_on_character_added then
                 for _, name in body_parts do
@@ -20100,7 +20755,14 @@ end
                     if part then
                         part["Material"] = name == "Head" and head_material or body_material
                         part["Color"] = local_material_color
-                        if part["Transparency"] ~= 1 then
+
+                        if use_wireframe then
+                            if local_material_hidden[part] == nil then
+                                local_material_hidden[part] = part["Transparency"]
+                            end
+                            part["Transparency"] = 1
+                            add_local_material_wireframe(part)
+                        elseif part["Transparency"] ~= 1 then
                             part["Transparency"] = local_model_transparency
                         end
                     end
@@ -20118,7 +20780,13 @@ end
                             handle["Material"] = body_material
                             handle["TextureID"] = ""
                             handle["Color"] = local_material_color
-                            handle["Transparency"] = local_model_transparency
+
+                            if use_wireframe then
+                                handle["Transparency"] = 1
+                                add_local_material_wireframe(handle)
+                            else
+                                handle["Transparency"] = local_model_transparency
+                            end
                         end
                     end
                 end
@@ -20151,6 +20819,8 @@ end
                 local_material_on_character_added:Disconnect()
                 local_material_on_character_added = nil
                 if local_character and local_parts["Head"] then
+                    clear_local_material_wireframes(true)
+                    mesh_wireframe.clear_cache()
                     remove_material(local_character, local_character, local_parts, juju_runtime_state.last_description)
                 end
             end
@@ -20191,7 +20861,8 @@ end
         end))
 
         create_connection(menu_references["local_model_type"]["on_dropdown_change"], function(value)
-            local_material_type = value[1] == "neon" and Enum["Material"]["Neon"] or Enum["Material"]["ForceField"]
+            local_material_wireframe = value[1] == "wireframe"
+            local_material_type = value[1] == "forcefield" and Enum["Material"]["ForceField"] or Enum["Material"]["Neon"]
 
             if local_material_on_character_added and local_character then
                 apply_local_material(local_character)
@@ -20249,6 +20920,7 @@ end
                     end
 
                     data[6] = rendering and true or false
+                    clear_esp_cache(data)
                 end
             end
         end)
@@ -20262,6 +20934,9 @@ end
             end
 
             for player, data in player_data do
+                cancel_esp_fade(data)
+                clear_esp_cache(data)
+
                 local drawings = data[5]
                 for _, drawing in drawings do
                     drawing:Destroy()
@@ -20303,6 +20978,8 @@ end
                 -- on; the highlight feature gets it back if it is still on.
                 restore_highlight(data)
             end
+
+            last_target = nil
 
             if character_added_connection then
                 character_added_connection:Disconnect()
@@ -22137,21 +22814,49 @@ do
 
     menu_references["material_tools"] = menu_references["local_character_section"]:create_element({["name"] = "material tools"}, {["toggle"] = {["flag"] = "material_tools"}})
         menu_references["material_tools_settings"] = menu_references["material_tools"]:create_settings()
-        menu_references["material_tools_material"] = menu_references["material_tools_settings"]:create_element({["name"] = "material"}, {["dropdown"] = {["flag"] = "material_tools_material", ["default"] = {"neon"}, ["options"] = {"forcefield", "neon"}, ["requires_one"] = true}})
+        menu_references["material_tools_material"] = menu_references["material_tools_settings"]:create_element({["name"] = "material"}, {["dropdown"] = {["flag"] = "material_tools_material", ["default"] = {"neon"}, ["options"] = {"forcefield", "neon", "wireframe"}, ["requires_one"] = true}})
         menu_references["material_tools_color"] = menu_references["material_tools_settings"]:create_element({["name"] = "color"}, {["colorpicker"] = {["color_flag"] = "material_tools_color", ["transparency_flag"] = "material_tools_transparency", ["default_color"] = color3_fromrgb(142, 242, 255), ["default_transparency"] = 0.8}})
 
     do
         local material_tools_connection = nil
         local material = Enum["Material"]["Neon"]
+        local material_wireframe = false
+        local mesh_wireframe = juju_runtime_state.mesh_wireframe
+
+        local clear_material_tool_wireframe = LPH_NO_VIRTUALIZE(function(handle)
+            if mesh_wireframe.has(handle) then
+                mesh_wireframe.hide(handle)
+
+                if handle["Parent"] then
+                    handle["Transparency"] = 0
+                end
+            end
+        end)
+
+        local add_material_tool_wireframe = LPH_NO_VIRTUALIZE(function(handle)
+            if not mesh_wireframe.available then
+                return
+            end
+
+            mesh_wireframe.show(handle, flags["material_tools_color"], flags["material_tools_transparency"])
+        end)
 
         local apply_material = LPH_JIT_MAX(function(tool, tool2)
             if tool then
                 local handle = find_first_child(tool, "Default")
 
                 if handle then
+                    clear_material_tool_wireframe(handle)
                     handle["Material"] = material
                     handle["Color"] = flags["material_tools_color"]
-                    handle["Transparency"] = flags["material_tools_transparency"]
+
+                    if material_wireframe and mesh_wireframe.available then
+                        handle["Transparency"] = 1
+                        add_material_tool_wireframe(handle)
+                    else
+                        handle["Transparency"] = flags["material_tools_transparency"]
+                    end
+
                     if not tool:GetAttribute("AAAAAAAAAA") then
                         tool:SetAttribute("AAAAAAAAAA", handle["TextureID"])
                     end
@@ -22161,6 +22866,7 @@ do
                 local handle = find_first_child(tool2, "Default")
 
                 if handle then
+                    clear_material_tool_wireframe(handle)
                     local attribute = tool2:GetAttribute("AAAAAAAAAA")
 
                     if attribute then
@@ -22185,6 +22891,7 @@ do
                 local handle = find_first_child(tool, "Default")
 
                 if handle then
+                    clear_material_tool_wireframe(handle)
                     local attribute = tool:GetAttribute("AAAAAAAAAA")
 
                     if attribute then
@@ -22197,6 +22904,10 @@ do
                 end
             end
 
+            if not value then
+                mesh_wireframe.clear_cache()
+            end
+
             if value then
                 if local_tool then
                     apply_material(local_tool)
@@ -22207,14 +22918,23 @@ do
         end)
 
         create_connection(menu_references["material_tools_material"]["on_dropdown_change"], function(value)
-            material = value[1] == "neon" and Enum["Material"]["Neon"] or Enum["Material"]["ForceField"]
+            material_wireframe = value[1] == "wireframe"
+            material = value[1] == "forcefield" and Enum["Material"]["ForceField"] or Enum["Material"]["Neon"]
 
             if material_tools_connection then
                 if local_tool then
                     local handle = find_first_child(local_tool, "Default")
 
                     if handle then
+                        clear_material_tool_wireframe(handle)
                         handle["Material"] = material
+
+                        if material_wireframe and mesh_wireframe.available then
+                            handle["Transparency"] = 1
+                            add_material_tool_wireframe(handle)
+                        else
+                            handle["Transparency"] = flags["material_tools_transparency"]
+                        end
                     end
                 end
             end
@@ -22227,6 +22947,10 @@ do
 
                     if handle then
                         handle["Color"] = value
+
+                        if mesh_wireframe.has(handle) then
+                            mesh_wireframe.show(handle, value, flags["material_tools_transparency"])
+                        end
                     end
                 end
             end
@@ -22238,7 +22962,11 @@ do
                     local handle = find_first_child(local_tool, "Default") or find_first_child(local_tool, "Handle")
 
                     if handle then
-                        handle["Transparency"] = value
+                        if mesh_wireframe.has(handle) then
+                            mesh_wireframe.show(handle, flags["material_tools_color"], value)
+                        else
+                            handle["Transparency"] = value
+                        end
                     end
                 end
             end
@@ -22491,27 +23219,7 @@ end)
 -- "root" and the default fallback. A missing head (decapitation) walks down the
 -- torso so the circle stays on the body.
 local get_fov_target_anchor = LPH_NO_VIRTUALIZE(function(target)
-    local parts = target and target[4]
-
-    if not parts then
-        return nil
-    end
-
-    local head = parts["Head"]
-
-    if head then
-        return head["Position"]
-    end
-
-    local upper_torso = parts["UpperTorso"]
-
-    if upper_torso then
-        return upper_torso["Position"]
-    end
-
-    local root = parts["HumanoidRootPart"]
-
-    return root and root["Position"] or nil
+    return get_follow_target_anchor(target)
 end)
 
 -- The point a "target" anchor follows. The feature's own point comes first.
@@ -23433,8 +24141,8 @@ local backtrack_data = {}
         local muzzle = base + vector3_new(0.004, 3.0208, -0.048)
 
         -- The answer is stable for a twentieth of a second: the aim point moves
-        -- every frame with the prediction, so the stored limb is followed rather
-        -- than re-solved. The point is translated from the limb that was aimed at,
+        -- with the tracked limb, so the stored limb is followed rather than
+        -- re-solved. The point is translated from the limb that was aimed at,
         -- not from the limb the packet names: those differ when another limb of
         -- the target crosses the line.
         if cache and cache["target"] == target and now - manipulation["last"] < 0.05 and cache["part"]["Parent"] and (cache["base"] - base)["Magnitude"] < 1 then
@@ -24219,14 +24927,9 @@ local backtrack_data = {}
 
     local get_ragebot_target = get_closest_to_mouse_position
 
-    local prediction = 0
-
-    -- The aim point is the live hitbox position. Prediction is deliberately
-    -- not applied: the server does not move the victim for a client's lead, so
-    -- a predicted point is a point the packet names and the server never sees.
-    local get_predicted_aim_position = LPH_NO_VIRTUALIZE(function(target, hitbox)
-        return hitbox["Position"]
-    end)
+    -- Shots aim at the live limb with no velocity lead: Da Hood hit-checks the
+    -- shot where the server sees the target, so extrapolated shot points miss
+    -- behind a moving body. Movement prediction stays in get_follow_target_anchor.
 
     local last_auto = clock()
     -- The center panel samples this at 10 Hz, so writing the global every frame
@@ -24274,6 +24977,9 @@ local backtrack_data = {}
         ragebot_manipulation = nil
         juju_runtime_state.ragebot_aim_velocity = nil
         juju_runtime_state.ragebot_aim_defensive = false
+        juju_runtime_state.resolver_status = "idle"
+        juju_runtime_state.resolver_samples = 0
+        juju_runtime_state.resolver_resolved = false
         target_velocity = vector3_zero
         ragebot_target = target
 
@@ -24407,6 +25113,7 @@ local backtrack_data = {}
         end
 
         local did_defensive = false
+        local resolved_aim_base = nil
 
         if ragebot_target == nil and ragebot_aim_position then
             ragebot_aim_position = nil
@@ -24487,6 +25194,9 @@ local backtrack_data = {}
                 ragebot_aim_position = nil
                 juju_runtime_state.ragebot_aim_velocity = nil
                 juju_runtime_state.ragebot_aim_defensive = false
+                juju_runtime_state.resolver_status = "idle"
+                juju_runtime_state.resolver_samples = 0
+                juju_runtime_state.resolver_resolved = false
                 target_last_position = nil
                 torso = nil
                 last_refresh = clock()
@@ -24502,7 +25212,15 @@ local backtrack_data = {}
                     local torso_position = torso["Position"]
                     if target_last_position and sample_dt > 1e-4 then
                         local distance = (torso_position - target_last_position)
-                        target_velocity = distance / sample_dt
+                        local velocity = distance / sample_dt
+
+                        -- A void teleport is not a heading; drop implausible
+                        -- samples instead of leading the shot metres off.
+                        if velocity["Magnitude"] < 250 then
+                            target_velocity = velocity
+                        else
+                            target_velocity = vector3_zero
+                        end
                     end
                     target_last_position = torso_position
                     last_refresh = now
@@ -24521,6 +25239,9 @@ local backtrack_data = {}
                 if target[3] ~= resolver_character then
                     resolver_character = target[3]
                     defensive_positions = {}
+                    juju_runtime_state.resolver_status = "idle"
+                    juju_runtime_state.resolver_samples = 0
+                    juju_runtime_state.resolver_resolved = false
                     target_last_position = nil
                     target_velocity = vector3_zero
                     juju_runtime_state.ragebot_aim_velocity = nil
@@ -24553,7 +25274,7 @@ local backtrack_data = {}
 
                 local old_time = clock()
 
-                ragebot_aim_position = get_predicted_aim_position(target, hitbox)
+                ragebot_aim_position = hitbox["Position"]
 
                 -- "at backtrack" aims at a hitbox the target was at.
                 if flags["auto_fire_at_backtrack"] then
@@ -24601,18 +25322,29 @@ local backtrack_data = {}
 
                     local highest = nil
                     local highest_weight = 0
+                    local sample_count = 0
                     for position, data in defensive_positions do
+                        sample_count = sample_count + 1
                         if data["weight"] > highest_weight then
                             highest_weight = data["weight"]
                             highest = position
                         end
                     end
 
+                    juju_runtime_state.resolver_samples = sample_count
+                    local trust_detail = string["format"](", trust %.2f/%.2f", highest_weight, void_spam_resolver_accuracy)
+
                     if highest and highest_weight > void_spam_resolver_accuracy then
+                        resolved_aim_base = highest
+                        -- Shoot the cluster where it was sampled; follow target
+                        -- leads this base point for movement in its own block.
                         ragebot_aim_position = highest
-                        target_velocity = vector3_zero
-                        target_last_position = highest
                         did_defensive = true
+                        juju_runtime_state.resolver_resolved = true
+                        juju_runtime_state.resolver_status = "resolved " .. sample_count .. trust_detail
+                    else
+                        juju_runtime_state.resolver_resolved = false
+                        juju_runtime_state.resolver_status = sample_count > 0 and ("sampling " .. sample_count .. trust_detail) or "idle"
                     end
                 end
             
@@ -24720,11 +25452,17 @@ local backtrack_data = {}
                         -- A plain shot is solved again from where the limb is
                         -- now, with the muzzle read after the wait; the point
                         -- solved before it describes a frame the target has
-                        -- already left. A backtrack, defensive, forced or
-                        -- manipulated point is a deliberate other frame and
-                        -- keeps what was solved.
-                        if not did_defensive and not flags["auto_fire_at_backtrack"] and not ragebot_manipulation and not juju_runtime_state.ragebot_force_position and not did_custom_aim and ragebot_aim_position then
-                            ragebot_aim_position = get_predicted_aim_position(target, fire_hitbox)
+                        -- already left. A resolved point keeps its cluster,
+                        -- while a backtrack, forced, manipulated or custom
+                        -- point is a deliberate other frame and keeps what was
+                        -- solved. No lead is added to either: only movement
+                        -- prediction uses the target's velocity now.
+                        if not flags["auto_fire_at_backtrack"] and not ragebot_manipulation and not juju_runtime_state.ragebot_force_position and not did_custom_aim and ragebot_aim_position then
+                            if did_defensive and resolved_aim_base then
+                                ragebot_aim_position = resolved_aim_base
+                            elseif not did_defensive and fire_hitbox then
+                                ragebot_aim_position = fire_hitbox["Position"]
+                            end
                         end
                     end
 
@@ -24767,21 +25505,11 @@ local backtrack_data = {}
                             end
                         end
 
+                        -- Auto fire sends the solved point without any velocity
+                        -- extrapolation: the live limb or resolver cluster for
+                        -- plain and resolved shots, and backtrack, forced,
+                        -- manipulated or custom points where they were solved.
                         local pos = ragebot_aim_position
-
-                        -- A plain shot goes at the limb where it is now, with
-                        -- no lead: the server does not predict movement, so a
-                        -- led point is one it never sees. A backtrack,
-                        -- defensive, manipulated or forced point is a
-                        -- deliberate other frame and keeps what was solved.
-                        if not did_defensive
-                            and not flags["auto_fire_at_backtrack"]
-                            and not ragebot_manipulation
-                            and not juju_runtime_state.ragebot_force_position
-                            and not did_custom_aim
-                        then
-                            pos = fire_hitbox["Position"]
-                        end
 
                         -- The packet leaves from each gun's barrel point, read
                         -- per gun in the loop below. A manipulated or baited
@@ -24958,12 +25686,18 @@ local backtrack_data = {}
                 target_last_position = nil
                 ragebot_aim_position = nil
                 ragebot_manipulation = nil
+                juju_runtime_state.resolver_status = "idle"
+                juju_runtime_state.resolver_samples = 0
+                juju_runtime_state.resolver_resolved = false
             end
         else
             -- No target, or no character to shoot from. Nothing is solved this
             -- frame, so the last solve must not outlive the shot it described:
             -- the center panel reads it.
             ragebot_manipulation = nil
+            juju_runtime_state.resolver_status = "idle"
+            juju_runtime_state.resolver_samples = 0
+            juju_runtime_state.resolver_resolved = false
         end
 
         is_defensive = did_defensive
@@ -25001,6 +25735,9 @@ local backtrack_data = {}
         if ragebot_target and character and ragebot_target[3] == character then
             juju_runtime_state.ragebot_force_position = position
             defensive_positions = {}
+            juju_runtime_state.resolver_status = "idle"
+            juju_runtime_state.resolver_samples = 0
+            juju_runtime_state.resolver_resolved = false
             delay(timer or local_ping/500, function()
                 juju_runtime_state.ragebot_force_position = nil
             end)
@@ -25032,6 +25769,9 @@ local backtrack_data = {}
     create_connection(menu_references["auto_fire_defensive"]["on_toggle_change"], function(value)
         defensive_positions = {}
         resolver_character = nil
+        juju_runtime_state.resolver_status = "idle"
+        juju_runtime_state.resolver_samples = 0
+        juju_runtime_state.resolver_resolved = false
     end)
 
     create_connection(menu_references["target_selection_notification"]["on_toggle_change"], function(value)
@@ -25046,10 +25786,6 @@ local backtrack_data = {}
 
     create_connection(menu_references["target_selection_cooldown"]["on_slider_change"], function(value)
         target_cooldown = value
-    end)
-
-    create_connection(menu_references["prediction"]["on_slider_change"], function(value)
-        prediction = value/1000
     end)
 
     create_connection(menu_references["fire_cooldown"]["on_slider_change"], function(value)
@@ -25070,6 +25806,9 @@ local backtrack_data = {}
         create_connection(menu_references["ragebot_enabled"]["on_toggle_change"], LPH_JIT_MAX(function(value)
             targets = {}
             defensive_positions = {}
+            juju_runtime_state.resolver_status = "idle"
+            juju_runtime_state.resolver_samples = 0
+            juju_runtime_state.resolver_resolved = false
 
             if ragebot_target then
                 set_ragebot_target(nil, nil)
@@ -25431,12 +26170,18 @@ local backtrack_data = {}
                 return
             end
 
-            -- Every style orbits the point the ragebot solved, the same point
-            -- the shot aims at: while the resolver is active this is the real
-            -- position behind a void-spamming target, so the shot origin stays
-            -- with the aim point instead of following the head into the void.
-            -- The head anchor remains the fallback for a frame without a solve.
-            local follow_position = ragebot_aim_position or (ragebot_target and get_follow_target_anchor(ragebot_target))
+            -- Every style orbits a point led by shift prediction. While the
+            -- resolver has locked a cluster, that resolved base point is led
+            -- here for movement so follow target stays with the real position
+            -- behind a void-spamming target. Otherwise the predicted head
+            -- anchor leads the live target, with the solved aim point as the
+            -- last fallback. Shots themselves use the unled point.
+            local anchor = ragebot_target and get_follow_target_anchor(
+                ragebot_target,
+                nil,
+                juju_runtime_state.ragebot_aim_defensive and ragebot_aim_position or nil
+            )
+            local follow_position = anchor or ragebot_aim_position
 
             if ragebot_target and ragebot_target[3] and ragebot_target[3]["Parent"] and hrp and ((not in_void and not stomping and not purchasing and (not juju_runtime_state.bait_flashing or juju_runtime_state.bait_following) and not juju_runtime_state.bait_waiting) or bypass) and follow_position and not ragebot_target[7] then
                 if stop_if_reloading and local_reloading then -- theres a reason for not using else ifs i think? i forget but im not risking it
@@ -27143,9 +27888,9 @@ local backtrack_data = {}
             local anchor = nil
 
             if target and target[3] and target[3]["Parent"] then
-                -- The live head with ping lead is the stable point the drawing
-                -- crosshair follows; the resolver point can jump between samples.
-                anchor = get_follow_target_anchor(target)
+                -- The live head is the stable point the crosshair follows; no
+                -- ping lead here, and the resolver point can jump between samples.
+                anchor = get_follow_target_anchor(target, false)
             end
 
             local goal_center = nil
