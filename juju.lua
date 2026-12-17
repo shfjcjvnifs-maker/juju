@@ -28989,10 +28989,10 @@ local backtrack_data = {}
                 local tick = clock()
                 local do_void_hide = not juju_runtime_state.ragebot_force_position or math_random(1,10) == 1
                 if flags["void_hide_exploit"] then
-                    if tick - last > void_hide_void_time then
+                    if not forced and tick - last > void_hide_void_time then
                         last = tick
                         in_void = false
-                    elseif tick - last < void_hide_teleport_time then
+                    elseif not forced and tick - last < void_hide_teleport_time then
                         in_void = false
                     elseif do_void_hide then
                         in_void = true
