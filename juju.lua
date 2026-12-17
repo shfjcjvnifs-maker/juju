@@ -9795,14 +9795,11 @@ do
     -- local bullet tracer never saw a manual shot. Feed the same signal from
     -- every shot this client sends: the tracer draws from the gun to the point
     -- the shot was sent to.
-    local bullet_trace_part = nil
     local bullet_trace_tick = 0
     local emit_local_bullet_tracer = LPH_NO_VIRTUALIZE(function(to)
         if not flags["local_bullet_tracers"] then
             return
         end
-
-
 
         -- Follow the locked target: a trace ends on the body the shot was meant
         -- for, so rapid fire spread and manual aim spray does not throw the line
@@ -9837,42 +9834,18 @@ do
             return
         end
 
-        local type_flags = flags["local_bullet_tracers_type"]
-        local is_beam = type_flags and type_flags[1] == "beam"
+        local ray = create_instance("Part", {
+            ["Anchored"] = true,
+            ["CanCollide"] = false,
+            ["CanQuery"] = false,
+            ["CanTouch"] = false,
+            ["Transparency"] = 1,
+            ["Size"] = vector3_new(0.1, 0.1, 0.1),
+            ["CFrame"] = cframe_new(from),
+            ["Parent"] = ignored
+        })
 
-        local ray
-
-        if is_beam then
-            -- The beam handler destroys the part, so it needs its own one.
-            ray = create_instance("Part", {
-                ["Anchored"] = true,
-                ["CanCollide"] = false,
-                ["CanQuery"] = false,
-                ["CanTouch"] = false,
-                ["Transparency"] = 1,
-                ["Size"] = vector3_new(0.1, 0.1, 0.1),
-                ["CFrame"] = cframe_new(from),
-                ["Parent"] = ignored
-            })
-        else
-            -- The line handler only reads the position once, so one part is
-            -- moved per shot instead of creating one part per shot.
-            if not bullet_trace_part or not bullet_trace_part["Parent"] then
-                bullet_trace_part = create_instance("Part", {
-                    ["Anchored"] = true,
-                    ["CanCollide"] = false,
-                    ["CanQuery"] = false,
-                    ["CanTouch"] = false,
-                    ["Transparency"] = 1,
-                    ["Size"] = vector3_new(0.1, 0.1, 0.1),
-                    ["Parent"] = ignored
-                })
-            end
-
-            bullet_trace_part["CFrame"] = cframe_new(from)
-            ray = bullet_trace_part
-        end
-
+        juju_runtime_state.last_manual_bullet_trace = tick
         signals["on_local_bullet_fired"]:Fire(ray, nil, cframe_new(to), true)
     end)
 
@@ -15356,10 +15329,11 @@ end)
 
     local do_line_bullet_tracer = LPH_JIT_MAX(function(object, _, position, is_local)
         local transparency = -(is_local and flags["local_bullet_tracers_transparency"] or flags["player_bullet_tracers_transparency"]) + 1
+        local outline_transparency = 1 - (is_local and flags["local_bullet_tracers_outline_transparency"] or flags["player_bullet_tracers_outline_transparency"])
         local outline = create_real_drawing("Line", {
             ["Color"] = is_local and flags["local_bullet_tracers_outline_color"] or flags["player_bullet_tracers_outline_color"],
             ["Thickness"] = 3,
-            ["Transparency"] = 1 - (is_local and flags["local_bullet_tracers_outline_transparency"] or flags["player_bullet_tracers_outline_transparency"]),
+            ["Transparency"] = outline_transparency,
             ["Visible"] = true
         })
         local line = create_real_drawing("Line", {
@@ -15411,11 +15385,10 @@ end)
             local from = vector2_new(pos["X"], pos["Y"])
 
             if elapsed_time > lifetime then
-                local elapsed_time = elapsed_time - lifetime
-                local value = get_value(tween_service, elapsed_time / 0.3, quad, out)
-                local new_transparency = transparency + (0 - transparency) * value
-                line["Transparency"] = new_transparency
-                outline["Transparency"] = new_transparency
+                local fade_time = elapsed_time - lifetime
+                local value = get_value(tween_service, fade_time / 0.3, quad, out)
+                line["Transparency"] = transparency + (0 - transparency) * value
+                outline["Transparency"] = outline_transparency + (0 - outline_transparency) * value
                 from = from + (line["From"] - from) * value
                 line["From"] = from
             else
@@ -15424,7 +15397,9 @@ end)
 
             line["To"] = to
 
-            local offset = (from-to).unit
+            local dir = from - to
+            local mag = sqrt(dir["X"] * dir["X"] + dir["Y"] * dir["Y"])
+            local offset = mag > 0 and (dir / mag) or vector2_new(1, 0)
 
             outline["From"] = from + offset
             outline["To"] = to - offset
@@ -15443,7 +15418,9 @@ end)
             end
         end
         line:Destroy()
+        outline:Destroy()
         line = nil
+        outline = nil
     end)
 
     local local_bullet_tracers_on_local_bullet_fired = nil
