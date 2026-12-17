@@ -9033,8 +9033,7 @@ local local_gun = nil
 local local_following = false
 
 -- True from an auto fire shot sent with "dont render" until its round trip has
--- closed. Every visual the shot can cause asks this one question, so both fire
--- modes hide exactly the same things.
+-- closed. Used to suppress local bullet sound; tracer/beam visuals still render.
 local ragebot_shot_hidden = LPH_NO_VIRTUALIZE(function()
     return ragebot_silent_shot_time ~= 0 and clock() - ragebot_silent_shot_time <= 0.25 + local_ping/1000
 end)
@@ -9803,13 +9802,7 @@ do
             return
         end
 
-        -- Auto fire "dont render": the auto fire block skips the beam, so the
-        -- local bullet tracer has to skip these shots as well or the line still
-        -- shows while the beam is off. The marker is set by whichever fire mode
-        -- released the shot, so this is the same check for both.
-        if ragebot_shot_hidden() then
-            return
-        end
+
 
         -- Follow the locked target: a trace ends on the body the shot was meant
         -- for, so rapid fire spread and manual aim spray does not throw the line
@@ -9984,11 +9977,8 @@ do
                         -- The ragebot starts its own result check for this shot and
                         -- passes it the point the packet actually carries. A second
                         -- check here would wait on the same health drop and report
-                        -- one hit twice. "dont render" hides this tracer exactly the
-                        -- way it hides the hook mode's own one.
-                        if not ragebot_shot_hidden() then
-                            emit_local_bullet_tracer(pos)
-                        end
+                        -- one hit twice.
+                        emit_local_bullet_tracer(pos)
 
                         -- Rewrite in place and send everything that came in. The
                         -- call used to be rebuilt with six arguments, which drops
@@ -13933,16 +13923,10 @@ end
 -- The point a followed target is drawn around, led by automatic shift
 -- prediction. Movement has to cover the replicated target's lag plus the
 -- follow packet's own trip, so the lead scales with the round trip (ping in
--- milliseconds over 500 seconds), capped at three quarters of a second so one
--- bad reading cannot throw the point metres off the body; high ping keeps
--- scaling instead of saturating at the old quarter-second cap. The prediction
--- slider overrides the lead (0 auto, 2000 disabled, else seconds) and only
--- applies to movement now, never to shots. Velocity comes from the ragebot's
--- own sample while this is the selected target, else the body assembly; a jump
--- or fling is discarded. The head is what the target is recognised by and the
--- part "view target" locks the camera to; a missing head walks down the torso
--- to the root so the anchor stays on the body. A missing or implausible
--- velocity leaves the live point untouched. A base position lets follow target
+-- milliseconds over 500 seconds), capped at three quarters of a second. Only
+-- movement (follow target) uses this lead, never shots. Velocity comes from the
+-- ragebot's own sample while this is the selected target, else the body
+-- assembly; a jump or fling is discarded. A base position lets follow target
 -- lead the resolver cluster the same way.
 local get_follow_target_anchor = LPH_NO_VIRTUALIZE(function(target, predict, base_position)
     local parts = target and target[4]
@@ -13987,17 +13971,7 @@ local get_follow_target_anchor = LPH_NO_VIRTUALIZE(function(target, predict, bas
         return position
     end
 
-    local prediction = (flags["prediction"] or 0) / 1000
-    local lead
-
-    if prediction <= 0 then
-        lead = clamp(local_ping / 500, 0, 0.75)
-    elseif prediction >= 2 then
-        lead = 0
-    else
-        lead = prediction
-    end
-
+    local lead = clamp(local_ping / 500, 0, 0.75)
     if lead <= 0 then
         return position
     end
@@ -14052,14 +14026,6 @@ end)
         wait()
         local name = object["Name"]
         if name == "BULLET_RAYS" then
-            -- Auto fire "dont render": the game replicates the shot's ray back to
-            -- the shooter a round trip after it was sent, when the firing block
-            -- has long moved on. Drop it against the shot marker here instead of
-            -- drawing it as a local tracer, the same rule for both fire modes.
-            if get_attribute(object, "OwnerCharacter") == local_name and ragebot_shot_hidden() then
-                destroy(object)
-                return
-            end
 
             local beam = find_first_child_of_class(object, "Beam")
             if beam then
@@ -16853,7 +16819,7 @@ end)
             menu_references["hit_chams_settings"] = menu_references["hit_chams"]:create_settings()
             menu_references["hit_chams_only_last_hit"] = menu_references["hit_chams_settings"]:create_element({["name"] = "only last hit"}, {["toggle"] = {["flag"] = "only_last_hit"}})
             menu_references["hit_chams_animation"] = menu_references["hit_chams_settings"]:create_element({["name"] = "animation"}, {["dropdown"] = {["flag"] = "hit_chams_animation", ["default"] = {"new fade"}, ["options"] = {"new fade", "fade", "none"}, ["requires_one"] = true}})
-            menu_references["hit_chams_type"] = menu_references["hit_chams_settings"]:create_element({["name"] = "type"}, {["dropdown"] = {["flag"] = "hit_chams_type", ["default"] = {"neon"}, ["options"] = {"forcefield", "outline", "neon"}, ["requires_one"] = true}})
+            menu_references["hit_chams_type"] = menu_references["hit_chams_settings"]:create_element({["name"] = "type"}, {["dropdown"] = {["flag"] = "hit_chams_type", ["default"] = {"neon"}, ["options"] = {"forcefield", "outline", "neon", "wireframe"}, ["requires_one"] = true}})
             menu_references["hit_chams_lifetime"] = menu_references["hit_chams_settings"]:create_element({["name"] = "lifetime"}, {["slider"] = {["flag"] = "hit_chams_lifetime", ["min"] = 0.1, ["max"] = 1.5, ["default"] = 0.8, ["decimals"] = 1, ["suffix"] = "s", ["prefix"] = ""}})
             menu_references["hit_chams_color"] = menu_references["hit_chams_settings"]:create_element({["name"] = "color"}, {["colorpicker"] = {["color_flag"] = "hit_chams_color", ["transparency_flag"] = "hit_chams_transparency", ["default_color"] = color3_fromrgb(142, 242, 255), ["default_transparency"] = 0.8}})
 
@@ -16861,6 +16827,7 @@ end)
 
         local hit_chams_transparency = 0.5
         local hit_chams_material = Enum["Material"]["Neon"]
+        local hit_chams_type = (type(flags["hit_chams_type"]) == "table" and flags["hit_chams_type"][1]) or flags["hit_chams_type"] or "neon"
         local hit_chams_lifetime = 1
         local hit_chams_color = color3_fromrgb(142, 242, 255)
         local hit_chams_part = create_instance("SelectionBox", {
@@ -16872,9 +16839,25 @@ end)
         })
         local only_last_hit = nil
         local last_model = nil
+        -- resolved lazily: mesh_wireframe is defined later in the file
+        local function hit_wireframe()
+            return juju_runtime_state.mesh_wireframe
+        end
 
         -- model -> finish; finish destroys the clone once.
         local hit_chams_finish = setmetatable({}, {["__mode"] = "k"})
+
+        local clear_hit_cham_wireframes = function(model)
+            local mw = hit_wireframe()
+            if not mw or not mw.available then
+                return
+            end
+            for _, child in get_children(model) do
+                if mw.has(child) then
+                    mw.hide(child)
+                end
+            end
+        end
 
         local destroy_model = function(model)
             local finish = hit_chams_finish[model]
@@ -16883,6 +16866,7 @@ end)
                 hit_chams_finish[model] = nil
                 finish()
             else
+                clear_hit_cham_wireframes(model)
                 destroy(model)
             end
         end
@@ -16900,11 +16884,16 @@ end)
                 if hit_chams_finish[model] then
                     elapsed_time+=dt
                     local transparency = hit_chams_transparency + (1 - hit_chams_transparency) * get_value(tween_service, elapsed_time / 0.25, quad, out)
+                    local mw = hit_wireframe()
                     for i = 1, #children do
                         local child = children[i]
-                        local child_transparency = child["Transparency"]
-                        if child_transparency ~= transparency and child_transparency ~= 1 then
-                            child["Transparency"] = transparency
+                        if mw and mw.has(child) then
+                            mw.show(child, hit_chams_color, transparency)
+                        else
+                            local child_transparency = child["Transparency"]
+                            if child_transparency ~= transparency and child_transparency ~= 1 then
+                                child["Transparency"] = transparency
+                            end
                         end
                     end
                 end
@@ -16954,16 +16943,25 @@ end)
                     elapsed_time+=dt
                     local transparency = hit_chams_transparency + (1 - hit_chams_transparency) * get_value(tween_service, elapsed_time / 0.15, quad, out)
                     local grow = size*transparency
+                    local mw = hit_wireframe()
                     for i = 1, #children do
                         local child = children[i]
-                        local child_transparency = child["Transparency"]
-                        if child_transparency ~= 1 then
-                            child["Transparency"] = transparency
-
+                        if mw and mw.has(child) then
                             local old_size = old_sizes[child]
-
                             if old_size then
                                 child["Size"] = old_size + grow
+                            end
+                            mw.show(child, hit_chams_color, transparency)
+                        else
+                            local child_transparency = child["Transparency"]
+                            if child_transparency ~= 1 then
+                                child["Transparency"] = transparency
+
+                                local old_size = old_sizes[child]
+
+                                if old_size then
+                                    child["Size"] = old_size + grow
+                                end
                             end
                         end
                     end
@@ -16997,6 +16995,7 @@ end)
 
                 finished = true
                 hit_chams_finish[model] = nil
+                clear_hit_cham_wireframes(model)
                 destroy(model)
             end
 
@@ -17026,6 +17025,8 @@ end)
                 character["Archivable"] = false
                 new_model["Name"] = "\0"
                 local children = get_children(new_model)
+                local mw = hit_wireframe()
+                local wireframe = hit_chams_type == "wireframe" and mw and mw.available
 
                 for i = 1, #children do
                     local part = children[i]
@@ -17033,7 +17034,7 @@ end)
                     if class_name == "MeshPart" then
                         part["Material"] = hit_chams_material
                         part["Color"] = hit_chams_color
-                        part["Transparency"] = hit_chams_transparency
+                        part["Transparency"] = wireframe and 1 or hit_chams_transparency
                         part["TextureID"] = ""
                         part["CanCollide"] = false
                         part["Anchored"] = true
@@ -17051,7 +17052,7 @@ end)
                         if hat then
                             hat["Material"] = hit_chams_material
                             hat["Color"] = hit_chams_color
-                            hat["Transparency"] = hit_chams_transparency
+                            hat["Transparency"] = wireframe and 1 or hit_chams_transparency
                             hat["TextureID"] = ""
                             hat["CanCollide"] = false
                             hat["Anchored"] = true
@@ -17060,6 +17061,14 @@ end)
                         end
                     else
                         destroy(part)
+                    end
+                end
+
+                if wireframe then
+                    for _, part in get_children(new_model) do
+                        if part["ClassName"] == "MeshPart" then
+                            mw.show(part, hit_chams_color, hit_chams_transparency)
+                        end
                     end
                 end
 
@@ -17128,7 +17137,7 @@ end)
             end
 
             if value then
-                hit_chams_on_player_hit = create_connection(signals["on_local_bullet_confirmed"], flags["hit_chams_type"] == "outline" and do_hit_chams_outline or do_hit_chams)
+                hit_chams_on_player_hit = create_connection(signals["on_local_bullet_confirmed"], hit_chams_type == "outline" and do_hit_chams_outline or do_hit_chams)
             end
         end)
 
@@ -17148,7 +17157,8 @@ end)
 
         create_connection(menu_references["hit_chams_type"]["on_dropdown_change"], function(value)
             local value = value[1]
-            hit_chams_material = value == "neon" and Enum["Material"]["Neon"] or value == "forcefield" and Enum["Material"]["ForceField"] or Enum["Material"]["ForceField"]
+            hit_chams_type = value
+            hit_chams_material = value == "neon" and Enum["Material"]["Neon"] or value == "forcefield" and Enum["Material"]["ForceField"] or Enum["Material"]["Neon"]
 
             if hit_chams_on_player_hit then
                 hit_chams_on_player_hit:Disconnect()
@@ -17482,6 +17492,10 @@ end)()
     sound_play["SoundPlay"] = LPH_JIT_MAX(function(handle, different)
         setthreadidentity(8)
         if local_guns[handle] then
+            if ragebot_shot_hidden() then
+                setthreadidentity(4)
+                return
+            end
             local gun = handle["Parent"]["Name"]:lower():sub(2, -2)
 
             if defaults[gun] then
@@ -20540,7 +20554,7 @@ end
             return lines
         end
 
-        local function render(part, record)
+        local function render(part, record, force_lines)
             local lines = record.geometry
 
             if not lines then
@@ -20554,6 +20568,8 @@ end
                 record.adornment = nil
                 record.points = nil
             end
+
+            local needs_lines = force_lines or not adornment
 
             if not adornment then
                 local ok, created = pcall(create_instance, "WireframeHandleAdornment", {
@@ -20570,32 +20586,32 @@ end
 
                 adornment = created
                 record.adornment = adornment
-            else
-                pcall(adornment.Clear, adornment)
+                needs_lines = true
             end
 
             adornment["Color3"] = record.color
             adornment["Transparency"] = record.transparency
             adornment["Thickness"] = 1
 
-            -- Reuse the scaled line buffer: only color and transparency changed,
-            -- so a colorpicker drag must not rebuild every Vector3 pair.
             local size = part["Size"]
             local points = record.points
 
             if not points or record.size ~= size then
                 points = table.create(#lines)
-
                 for i = 1, #lines do
                     points[i] = lines[i] * size
                 end
-
                 record.points = points
                 record.size = size
+                needs_lines = true
             end
 
-            if not pcall(adornment.AddLines, adornment, points) then
+            if needs_lines then
                 pcall(adornment.Clear, adornment)
+                if not pcall(adornment.AddLines, adornment, points) then
+                    pcall(adornment.Clear, adornment)
+                    record.points = nil
+                end
             end
         end
 
@@ -20607,7 +20623,7 @@ end
             local record = records[part]
 
             if record then
-                local changed = record.color ~= color or record.transparency ~= transparency
+                local changed = record.color ~= color or record.transparency ~= transparency or record.size ~= part["Size"]
                 record.color = color
                 record.transparency = transparency
 
@@ -20645,7 +20661,7 @@ end
             record.geometry = lines
 
             if lines then
-                render(part, record)
+                render(part, record, true)
             end
         end
 
@@ -23481,9 +23497,7 @@ local backtrack_data = {}
         -- The hitbox above is the preference order, not a fixed answer: the aim
         -- takes the first limb on it that a ray from the muzzle can see, and
         -- only falls back to the plain pick when every limb is behind cover.
-        menu_references["prediction"] = menu_references["general_section"]:create_element({["name"] = "prediction"}, {["slider"] = {["flag"] = "prediction", ["min"] = 0, ["max"] = 2000, ["default"] = 0, ["min_text"] = "auto", ["max_text"] = "disabled", ["suffix"] = "%", ["decimals"] = 2}})
-        menu_references["prediction_settings"] = menu_references["prediction"]:create_settings()
-        menu_references["resolver_rate"] = menu_references["prediction_settings"]:create_element({["name"] = "resolver rate"}, {["slider"] = {["flag"] = "resolver_rate", ["min"] = 0, ["suffix"] = "s", ["max"] = 0.1, ["default"] = 0.037, ["decimals"] = 4}})
+        menu_references["resolver_rate"] = menu_references["general_section"]:create_element({["name"] = "resolver rate"}, {["slider"] = {["flag"] = "resolver_rate", ["min"] = 0, ["suffix"] = "s", ["max"] = 0.1, ["default"] = 0.037, ["decimals"] = 4}})
         menu_references["shot_delay"] = menu_references["general_section"]:create_element({["name"] = "shot delay"}, {["slider"] = {["flag"] = "shot_delay", ["min"] = 0, ["max"] = 1000, ["suffix"] = "ms", ["default"] = 0, ["min_text"] = "none"}})
         menu_references["ragebot_field_of_view"] = menu_references["general_section"]:create_element({["name"] = "field of view"}, {["slider"] = {["flag"] = "ragebot_field_of_view", ["min"] = 5, ["max"] = 180, ["suffix"] = "°", ["default"] = 180, ["max_text"] = "full"}})
         menu_references["fire_cooldown"] = menu_references["general_section"]:create_element({["name"] = "fire cooldown"}, {["slider"] = {["flag"] = "fire_cooldown", ["min"] = 0, ["max"] = 300, ["suffix"] = "ms", ["default"] = 0, ["min_text"] = "fastest", ["max_text"] = "slowest"}})
@@ -25557,8 +25571,7 @@ local backtrack_data = {}
                         local fired_origin = nil
                         local previous_silent_time = ragebot_silent_shot_time
 
-                        -- Visibility is decided once for the whole volley, so
-                        -- every gun in it hides or shows together.
+                        -- "dont render" mutes local bullet sound only (tracer/beam still shown).
                         ragebot_silent_shot_time = flags["auto_fire_dont_render"] and pull_tick or 0
 
                         -- Every gun that can fire is solved first, so the
@@ -25608,9 +25621,8 @@ local backtrack_data = {}
                                 break
                             end
 
-                            -- One beam per gun per pull; "dont render" hides it
-                            -- through the shot marker.
-                            if shot <= #ready_guns and shoot and not ragebot_shot_hidden() then
+                            -- One beam per gun per pull.
+                            if shot <= #ready_guns and shoot then
                                 setthreadidentity(8)
                                 pcall(function()
                                     local env = getfenv(shoot)
@@ -26170,7 +26182,7 @@ local backtrack_data = {}
                 return
             end
 
-            -- Every style orbits a point led by shift prediction. While the
+            -- Every style orbits a point led by follow-target prediction. While the
             -- resolver has locked a cluster, that resolved base point is led
             -- here for movement so follow target stays with the real position
             -- behind a void-spamming target. Otherwise the predicted head
