@@ -13920,15 +13920,8 @@ end
 
 -- >> ( follow prediction )
 
--- The point a followed target is drawn around, led by automatic shift
--- prediction. Movement has to cover the replicated target's lag plus the
--- follow packet's own trip, so the lead scales with the round trip (ping in
--- milliseconds over 500 seconds), capped at three quarters of a second. Only
--- movement (follow target) uses this lead, never shots. Velocity comes from the
--- ragebot's own sample while this is the selected target, else the body
--- assembly; a jump or fling is discarded. A base position lets follow target
--- lead the resolver cluster the same way.
-local get_follow_target_anchor = LPH_NO_VIRTUALIZE(function(target, predict, base_position)
+-- The point a followed target is drawn around (no prediction/lead).
+local get_follow_target_anchor = LPH_NO_VIRTUALIZE(function(target, _predict, base_position)
     local parts = target and target[4]
 
     if not parts then
@@ -13963,51 +13956,7 @@ local get_follow_target_anchor = LPH_NO_VIRTUALIZE(function(target, predict, bas
         end
     end
 
-    if not position then
-        return nil
-    end
-
-    if predict == false then
-        return position
-    end
-
-    local lead = clamp(local_ping / 500, 0, 0.75)
-    if lead <= 0 then
-        return position
-    end
-
-    local velocity = nil
-
-    if target == ragebot_target and juju_runtime_state.ragebot_aim_velocity then
-        local sampled = juju_runtime_state.ragebot_aim_velocity
-        local magnitude = sampled["Magnitude"]
-
-        if magnitude > 0.1 and magnitude < 250 then
-            velocity = sampled
-        end
-    end
-
-    if not velocity then
-        local root = parts["HumanoidRootPart"] or parts["UpperTorso"] or parts["Head"]
-
-        if root then
-            local assembly_velocity = root["AssemblyLinearVelocity"] or root["Velocity"]
-
-            if assembly_velocity then
-                local magnitude = assembly_velocity["Magnitude"]
-
-                if magnitude > 0.1 and magnitude < 250 then
-                    velocity = assembly_velocity
-                end
-            end
-        end
-    end
-
-    if not velocity then
-        return position
-    end
-
-    return position + velocity * lead
+    return position
 end)
 
 -- >> ( game )
@@ -23235,15 +23184,13 @@ end)
 -- "root" and the default fallback. A missing head (decapitation) walks down the
 -- torso so the circle stays on the body.
 local get_fov_target_anchor = LPH_NO_VIRTUALIZE(function(target)
-    return get_follow_target_anchor(target)
+    return get_follow_target_anchor(target, false)
 end)
 
 -- The point a "target" anchor follows. The feature's own point comes first.
 -- When it has none -- the target is outside that feature's own field of view --
 -- the selected ragebot target's head stands in, so a locked target is followed
--- by every circle instead of only by the one that locked it. The ragebot's
--- solved point is the last resort: it can be a predicted or defensive position
--- that is not where the target actually is.
+-- by every circle instead of only by the one that locked it.
 local get_fov_follow_target_position = LPH_NO_VIRTUALIZE(function(position)
     if position and position ~= vector3_zero then
         return position
@@ -23257,10 +23204,6 @@ local get_fov_follow_target_position = LPH_NO_VIRTUALIZE(function(position)
         if anchor then
             return anchor
         end
-    end
-
-    if ragebot_aim_position and ragebot_aim_position ~= vector3_zero then
-        return ragebot_aim_position
     end
 
     return nil
@@ -24943,7 +24886,7 @@ local backtrack_data = {}
 
     -- Shots aim at the live limb with no velocity lead: Da Hood hit-checks the
     -- shot where the server sees the target, so extrapolated shot points miss
-    -- behind a moving body. Movement prediction stays in get_follow_target_anchor.
+    -- behind a moving body.
 
     local last_auto = clock()
     -- The center panel samples this at 10 Hz, so writing the global every frame
@@ -25135,15 +25078,11 @@ local backtrack_data = {}
             target_velocity = vector3_zero
         end
 
-        -- "target" follows the selected target itself, read live this frame: the
-        -- aim point is solved further down, so using it left the circle a frame
-        -- behind at best and on the cursor on the frame a target was just set.
-        -- The head is used rather than the solver's hitbox so the circle stays on
-        -- the body when the hitbox rolls a limb, and lines up with "view target".
+        -- "target" follows the selected target itself (no prediction).
         local fov_follow_position = nil
 
         if ragebot_target then
-            fov_follow_position = get_fov_target_anchor(ragebot_target) or ragebot_aim_position
+            fov_follow_position = get_fov_target_anchor(ragebot_target)
         end
 
         if fov_circle then
@@ -26182,15 +26121,10 @@ local backtrack_data = {}
                 return
             end
 
-            -- Every style orbits a point led by follow-target prediction. While the
-            -- resolver has locked a cluster, that resolved base point is led
-            -- here for movement so follow target stays with the real position
-            -- behind a void-spamming target. Otherwise the predicted head
-            -- anchor leads the live target, with the solved aim point as the
-            -- last fallback. Shots themselves use the unled point.
+            -- Orbit target anchor (no prediction). Uses resolver base when locked.
             local anchor = ragebot_target and get_follow_target_anchor(
                 ragebot_target,
-                nil,
+                false,
                 juju_runtime_state.ragebot_aim_defensive and ragebot_aim_position or nil
             )
             local follow_position = anchor or ragebot_aim_position
